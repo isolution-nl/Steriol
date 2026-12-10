@@ -32,6 +32,11 @@ my @strings = ('', 'a', 'abc', 'abcd', 'hello world', "caf\xe9", "caf\x{e9}x", "
 utf8::upgrade(my $up = 'upgraded ascii');
 push @strings, $up;
 
+package Fz {
+    sub FREEZE ($self, $s) { ($self->{x}, $s) }
+    sub THAW ($class, $s, $x, @) { bless { x => $x }, $class }
+}
+
 sub rnd_scalar ($floats = \@floats) {
     my $k = int rand 6;
     return $ints[ rand @ints ]                         if $k == 0;
@@ -56,11 +61,12 @@ sub rnd_perl ($depth, $pool) {
     }
     if ($k == 6 && @$pool) { return $pool->[ rand @$pool ] }    # shared
     if ($k == 7) {
-        my $o = bless { x => rnd_perl($depth + 1, $pool) }, (qw(Foo Bar Foo::Baz))[ rand 3 ];
+        my $o = bless { x => rnd_perl($depth + 1, $pool) }, (qw(Foo Bar Foo::Baz Fz))[ rand 4 ];
         push @$pool, $o;
         return $o;
     }
     my $a = [ map { rnd_perl($depth + 1, $pool) } 1 .. 1 + int rand 3 ];
+    weaken($a->[0]) if ref $a->[0] && rand() < 0.2;    # weak: held elsewhere, or not
     push @$pool, $a;
     return $a;
 }
@@ -86,8 +92,9 @@ sub canon ($page, $v) { unpack 'H*', ($page ? $canon_rud1 : $canon_perl)->encode
 
 my @perl_opts = ({}, { canonical => 1 }, { sort_keys => 1 }, { sort_keys => 3 }, { dedupe_strings => 1 },
     { canonical_refs => 1 }, { no_shared_hashkeys => 1 }, { no_bless_objects => 1 },
-    { dedupe_strings => 1, sort_keys => 2, canonical_refs => 1 });
-my @rud1_opts = ({ plugin => 'rud1' }, { plugin => 'rud1', dedupe_strings => 1 });
+    { dedupe_strings => 1, sort_keys => 2, canonical_refs => 1 }, { aliased_dedupe_strings => 1 },
+    { freeze_callbacks => 1 });
+my @rud1_opts = ({ plugin => 'rud1' }, { plugin => 'rud1', dedupe_strings => 1 }, { plugin => 'rud1', chunk_size => 4 });
 
 my ($enc_bad, $dec_bad, $n) = (0, 0, 0);
 my %pp_dec = (plain => Steriol::Decoder::PP->new, ordered => Steriol::Decoder::PP->new({ ordered_hashes => 1 }));
@@ -117,7 +124,7 @@ for my $i (1 .. 600) {
         }
         next unless defined $pp;
         for my $d (qw(plain ordered)) {
-            my $pv = $pp_dec{$d}->decode($pp);
+            my $pv; eval { $pv = $pp_dec{$d}->decode($pp); 1 } or do { diag("PP decode: $@ " . explain($o) . unpack('H*', $pp)); $dec_bad++; next };
             my $xv = $xs_dec{$d}->decode($pp);
             if (canon($rud1, $pv) ne canon($rud1, $xv)) {
                 $dec_bad++;
@@ -190,6 +197,22 @@ is($bad, 0, 'mutated documents: the same data or the same error');
         like($xe, qr/invalid UTF-8/, "long strings, threads $t: invalid UTF-8 found");
         is(nl($xe), nl($pe), "long strings, threads $t: the same error");
     }
+}
+
+# Deep nesting, to the default max_recursion_depth: the C stack holds it.
+{
+    my $h = {};
+    my $p = $h;
+    for (2 .. 10000) { $p->{a} = {}; $p = $p->{a} }
+    my $doc = Steriol::Encoder->new->encode($h);
+    is($doc, Steriol::Encoder::PP->new->encode($h), 'nesting 10000 deep: encoded alike');
+    my $back = Steriol::Decoder->new({ max_recursion_depth => 20000 })->decode($doc);
+    my $n = 0;
+    while (ref $back) { $back = $back->{a}; $n++ }
+    is($n, 10000, 'nesting 10000 deep: decoded');
+    $p->{a} = {};
+    eval { Steriol::Encoder->new->encode($h) };
+    like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(10000\)/, 'nesting 10001 deep: refused');
 }
 
 done_testing;

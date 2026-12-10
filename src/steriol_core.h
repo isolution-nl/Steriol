@@ -494,12 +494,27 @@ stl_ncpu(void)
     return (int)n;
 }
 
+/* In a forked child-process only the forking thread lives: the pool
+ * starts afresh, its locks new (another thread may have held them). */
+static void
+stl_pool_after_fork(void)
+{
+    stl_pool_t *P = &stl_pool;
+    pthread_mutex_init(&P->mu, NULL);
+    pthread_mutex_init(&P->job_mu, NULL);
+    pthread_cond_init(&P->work, NULL);
+    pthread_cond_init(&P->done, NULL);
+    P->nthreads = 0;
+    P->n = P->next = P->finished = 0;
+}
+
 /* Starts up to want - 1 workers (the caller is the last one). */
 static int
 stl_pool_start(int want)
 {
     stl_pool_t *P = &stl_pool;
     pthread_mutex_lock(&P->mu);
+    if (!P->started) pthread_atfork(NULL, NULL, stl_pool_after_fork);
     while (P->nthreads < want - 1 && P->nthreads < STL_MAX_THREADS - 1) {
         pthread_t t;
         pthread_attr_t at;

@@ -1,6 +1,8 @@
 package Steriol::Encoder::PP;
 
 use v5.36;
+use strict;
+use warnings;
 no warnings qw(recursion experimental::builtin);
 use B ();
 use Carp ();
@@ -19,7 +21,7 @@ my %OPTION = map { $_ => 1 } qw(
     plugin croak_on_bless refuse_objects no_bless_objects freeze_callbacks
     max_recursion_depth canonical no_shared_hashkeys sort_keys canonical_refs
     dedupe_strings aliased_dedupe_strings undef_unknown stringify_unknown warn_unknown
-    threads
+    threads chunk_size
 );
 
 # The immortals: a reference to one of them is written as such.
@@ -48,19 +50,24 @@ sub new ($class, $opt = undef) {
         unless $self{max_recursion_depth} =~ /\A[1-9][0-9]*\z/;
     Carp::croak('Steriol: undef_unknown and stringify_unknown are mutually exclusive')
         if $self{undef_unknown} && $self{stringify_unknown};
-    $self{sort_keys} //= $self{canonical} ? 2 : 0;
+    $self{sort_keys} //= $self{canonical} ? 1 : 0;
+    $self{canonical_refs} //= $self{canonical} ? 1 : 0;
     Carp::croak('Steriol: sort_keys is 0, 1, 2 or 3') unless $self{sort_keys} =~ /\A[0-3]\z/;
     $self{warn_unknown} //= 0;
     Carp::croak('Steriol: warn_unknown is an integer') unless $self{warn_unknown} =~ /\A-?[0-9]+\z/;
+    $self{chunk_size} //= 1048576;
+    Carp::croak(q(Steriol: chunk_size is 0 or a whole number of at least 4))
+        unless $self{chunk_size} =~ /\A(?:0|[4-9]|[1-9][0-9]+)\z/;
     Steriol::Registry::check_threads(\%self);
     return bless \%self, $class;
 }
 
 sub page ($self) { $self->{page} }
 
-sub encode_to_file ($self, $file, $data, $append = 0) {
+sub encode_to_file {    # no signature: see encode
+    my ($self, $file, undef, $append) = @_;
     $self = $self->new unless ref $self;
-    my $doc = $self->encode($data);
+    my $doc = $self->encode($_[2]);
     my $mode = $append ? '>>' : '>';
     open(my $fh, $mode, $file)
         or Carp::croak("Steriol: cannot open '$file' for " . ($append ? 'appending' : 'writing') . ": $!");
@@ -70,25 +77,43 @@ sub encode_to_file ($self, $file, $data, $append = 0) {
     return;
 }
 
-sub encode ($self, $data, $header = undef) {
+# The reference counts that decide between the short and the long form of
+# a reference are measured on the caller's values themselves, before any
+# copy is made: hence no signature here.
+sub encode {
+    my $self = shift;
+    my $rc  = _rc($_[0]);
+    my $hrc = _rc($_[1]);
     local $self->{_bits} = 0;
-    my $suffix = defined $header ? "\x01" . $self->_body($header) : '';
-    my $body   = $self->_body($data);
+    my $suffix = defined $_[1] ? "\x01" . $self->_body($_[1], $hrc) : '';
+    my $body   = $self->_body($_[0], $rc);
     return MAGIC . chr(PROTOCOL_VERSION) . chr($self->{page} | $self->{_bits})
         . varint(length $suffix) . $suffix . $body;
 }
 
-sub _body ($self, $data) {
+# The reference count of what $_[0] refers to (0 for a non-reference).
+sub _rc { ref $_[0] ? _refcnt(B::svref_2object($_[0])) : 0 }
+
+# An immortal (undef, yes, no) counts as held once: it is never tracked.
+sub _refcnt ($b) { $b->isa('B::SPECIAL') ? 1 : $b->REFCNT }
+
+# The reference count of the scalar $_[0] itself: its slot.
+sub _slot_rc { _refcnt(B::svref_2object(\$_[0])) - 1 }
+
+sub _body ($self, $data, $rc) {
     my $page = $self->{page};
     if ($page == PAGE_PERL) {
         my $s = $self->_state;
-        _scan($s, $data, undef, 0, 0);
-        _emit($s, $data, undef, 0, 0, 0);
+        _weak_targets($s, $data, {});
+        _emit($s, $data, undef, 0, $rc, 0, 0);
+        for my $w (@{ $s->{pending} }) {
+            Carp::croak($w->[1]) unless $s->{strong}{ $w->[0] };
+        }
         return $s->{buf};
     }
     if ($page == PAGE_RUD1) {
         my $s = $self->_state;
-        _r_emit($s, $data, 0, 0);
+        _r_emit($s, $data, 0, 0, $rc);
         return $s->{buf};
     }
     my $w = Steriol::Writer->new;
@@ -101,14 +126,18 @@ sub _body ($self, $data) {
 sub _state ($self) {
     return {
         o       => $self,
+        page    => $self->{page},
         buf     => '',
-        count   => {},    # address => occurrences
-        strong  => {},    # address => strong references
-        off     => {},    # address => offset of its first, tracked, tag
+        weak    => {},    # address => 1: a weak reference to it is in the data
+        strong  => {},    # address => 1: a strong reference to it was written
+        off     => {},    # address => offset of its tag, tracked once referred to again
         frozen  => {},    # address => [ FREEZE results ]
         thawing => {},    # address => 1 while its FREEZE results are written
-        keys    => {},    # hash key => offset of its string tag
+        keys    => {},    # string => offset of its string tag (keys, dedupe_strings)
+        soff    => {},    # string => offset of its tag (aliased_dedupe_strings)
         classes => {},    # class name => offset of its string tag
+        pending => [],    # [ address, message ]: weak references to check at the end
+        keep    => [],    # copies of tied values, alive to the end
         path    => [],
         maxd    => $self->{max_recursion_depth},
     };
@@ -125,26 +154,73 @@ sub _depth ($s, $depth) {
 
 sub _pos ($s) { length($s->{buf}) + 1 }    # the offset the next tag will have
 
-# --- the Perl page: pass 1, counting --------------------------------------
+# Sets the track flag of the tag at offset $o.
+sub _track ($s, $o) { vec($s->{buf}, $o - 1, 8) |= TRACK_FLAG; return }
 
-sub _hash_entries ($h) {
-    if (my $t = tied %$h) {
-        if (ref $t eq 'Steriol::Hash::Ordered') {
-            return map { [ $_, $t->{v}{$_}, refaddr(\$t->{v}{$_}), isweak($t->{v}{$_}) ] } $t->keys_in_order;
+# --- the entries of arrays and hashes --------------------------------------
+
+# An entry: [ value, slot address, slot may repeat, reference count of the
+# value's referent, weak ]. A tied container's values are copies: they
+# have no slot, and what they refer to is held twice.
+
+sub _array_entries ($s, $a) {
+    my @e;
+    if (tied @$a) {
+        for my $i (0 .. $#$a) {
+            my $v = $a->[$i];
+            push @{ $s->{keep} }, \$v;
+            push @e, [ $v, undef, 0, ref $v ? 2 : 0, 0 ];
         }
-        return map { [ $_, $h->{$_}, undef, 0 ] } keys %$h;
+        return @e;
     }
-    return map { [ $_, $h->{$_}, refaddr(\$h->{$_}), isweak($h->{$_}) ] } keys %$h;
+    for my $i (0 .. $#$a) {
+        if (!exists $a->[$i]) { push @e, undef; next }
+        my $rc   = _rc($a->[$i]);
+        my $addr = refaddr(\$a->[$i]);
+        my $rep  = _slot_rc($a->[$i]) > 1 || $s->{weak}{$addr};
+        push @e, [ $a->[$i], $addr, $rep, $rc, isweak($a->[$i]) ];
+    }
+    return @e;
 }
 
-# The hash entries in the order of sort_keys: 0 as stored, 1 by the length
-# of the key's bytes (UTF-8 for a text key), then its bytes, then text after
-# bytes; 2 in Perl's cmp order; 3 in reverse cmp order. Ordered hashes keep
-# their order.
-sub _sorted_entries ($s, $h) {
-    my @e = _hash_entries($h);
+# The entries of a hash, with their keys: [ key, value, slot, may repeat,
+# reference count, weak ].
+sub _hash_entries ($s, $h) {
+    my @e;
+    if (my $t = tied %$h) {
+        if (ref $t eq 'Steriol::Hash::Ordered') {
+            my $v = $t->{v};
+            for my $k ($t->keys_in_order) {
+                my $rc   = _rc($v->{$k});
+                my $addr = refaddr(\$v->{$k});
+                my $rep  = _slot_rc($v->{$k}) > 1 || $s->{weak}{$addr};
+                push @e, [ $k, $v->{$k}, $addr, $rep, $rc, isweak($v->{$k}) ];
+            }
+            return @e;
+        }
+        for my $k (keys %$h) {
+            my $v = $h->{$k};
+            push @{ $s->{keep} }, \$v;
+            push @e, [ $k, $v, undef, 0, ref $v ? 2 : 0, 0 ];
+        }
+        return @e;
+    }
+    for my $k (keys %$h) {
+        my $rc   = _rc($h->{$k});
+        my $addr = refaddr(\$h->{$k});
+        my $rep  = _slot_rc($h->{$k}) > 1 || $s->{weak}{$addr};
+        push @e, [ $k, $h->{$k}, $addr, $rep, $rc, isweak($h->{$k}) ];
+    }
+    return @e;
+}
+
+# The hash entries in the order of sort_keys ($sk): 0 as stored, 1 by the
+# length of the key's bytes (UTF-8 for a text key), then its bytes, then
+# text after bytes; 2 in Perl's cmp order; 3 in reverse cmp order. Ordered
+# hashes keep their order.
+sub _sorted_entries ($s, $h, $sk) {
+    my @e = _hash_entries($s, $h);
     my $t = tied %$h;
-    my $sk = $s->{o}{sort_keys};
     return @e if !$sk || (ref $t && ref $t eq 'Steriol::Hash::Ordered');
     return sort { $a->[0] cmp $b->[0] } @e if $sk == 2;
     return sort { $b->[0] cmp $a->[0] } @e if $sk == 3;
@@ -161,14 +237,6 @@ sub _plain_string ($v) {
     return !builtin::created_as_number($v);
 }
 
-sub _array_entries ($a) {
-    if (tied @$a) {
-        return map { [ $a->[$_], undef, 0 ] } 0 .. $#$a;
-    }
-    return map { exists $a->[$_] ? [ $a->[$_], refaddr(\$a->[$_]), isweak($a->[$_]) ] : [ undef, undef, 0 ] }
-        0 .. $#$a;
-}
-
 # The classes written as values, not as objects: Math::BigInt on both
 # pages; Math::BigRat on the rud1 page only (the Perl page keeps to
 # Sereal's tags, so there a Math::BigRat is an object like any other).
@@ -176,90 +244,73 @@ sub _is_value_class ($v, $rud1 = 0) {
     return $v->isa('Math::BigInt') && !$v->isa('Math::BigFloat') || $rud1 && $v->isa('Math::BigRat');
 }
 
-sub _scan ($s, $v, $slot, $weak, $depth) {
-    _depth($s, $depth + (ref $v ? 1 : 0));
-    if (defined $slot) {
-        return if $s->{count}{$slot}++;
-        if ($s->{o}{aliased_dedupe_strings} && !ref $v && _plain_string($v) && length($v) > 3) {
-            $s->{scount}{ (utf8::is_utf8($v) ? 'u' : 'b') . $v }++;
-            return;
-        }
-    }
+# --- the Perl page ---------------------------------------------------------
+#
+# One pass: a value is written the first time it is met. Whatever may be
+# met again (held by more than one reference, or weakly referred to) is
+# written in the long form and its offset kept; a second meeting writes a
+# REFP or an ALIAS to it and sets the track flag of its tag in place.
+
+# The addresses weak references in the data refer to: these may be met
+# twice even when only one strong reference holds them.
+sub _weak_targets ($s, $v, $seen) {
     return unless ref $v;
-    my $ra = refaddr $v;
-    $s->{strong}{$ra}++ unless $weak;
-    return if $s->{count}{$ra}++;
-    my $class = blessed $v;
-    if (defined $class) {
-        return if _is_value_class($v) || re::is_regexp($v);
-        _fail($s, "found an object of class '$class' and croak_on_bless is set")
-            if $s->{o}{croak_on_bless};
-        _fail($s, "found an object of class '$class' and refuse_objects is set")
-            if $s->{o}{refuse_objects};
-        if ($s->{o}{freeze_callbacks} && !$s->{o}{no_bless_objects} && $v->can('FREEZE')) {
-            my @r = $v->FREEZE('Steriol');
-            my $frozen = \@r;
-            $s->{frozen}{$ra} = $frozen;
-            push @{ $s->{path} }, "->FREEZE";
-            _scan($s, $frozen, undef, 0, $depth + 1);
-            pop @{ $s->{path} };
-            return;
-        }
-    }
+    return if $seen->{ refaddr $v }++;
+    return if blessed $v && (_is_value_class($v) || re::is_regexp($v));
     my $type = reftype $v;
     if ($type eq 'ARRAY') {
-        my @e = _array_entries($v);
-        for my $i (0 .. $#e) {
-            push @{ $s->{path} }, "->[$i]";
-            _scan($s, @{ $e[$i] }, $depth + 1);
-            pop @{ $s->{path} };
+        return if tied @$v;
+        for my $i (0 .. $#$v) {
+            next unless exists $v->[$i];
+            $s->{weak}{ refaddr $v->[$i] } = 1 if isweak($v->[$i]);
+            _weak_targets($s, $v->[$i], $seen);
         }
     }
     elsif ($type eq 'HASH') {
-        for my $e (_hash_entries($v)) {
-            push @{ $s->{path} }, "->{$e->[0]}";
-            _scan($s, @$e[ 1 .. 3 ], $depth + 1);
-            pop @{ $s->{path} };
+        my $t = tied %$v;
+        return if $t && ref $t ne 'Steriol::Hash::Ordered';
+        my $h = $t ? $t->{v} : $v;
+        for my $k (keys %$h) {
+            $s->{weak}{ refaddr $h->{$k} } = 1 if isweak($h->{$k});
+            _weak_targets($s, $h->{$k}, $seen);
         }
     }
-    elsif ($type eq 'SCALAR' || $type eq 'REF' || $type eq 'VSTRING') {
-        push @{ $s->{path} }, '->$*';
-        _scan($s, $$v, undef, isweak($$v), $depth + 1);
-        pop @{ $s->{path} };
+    elsif ($type eq 'SCALAR' || $type eq 'REF') {
+        $s->{weak}{ refaddr $$v } = 1 if isweak($$v);
+        _weak_targets($s, $$v, $seen);
     }
     return;
 }
 
-# --- the Perl page: pass 2, writing ---------------------------------------
-
-sub _emit ($s, $v, $slot, $in_slot, $weak, $depth) {
-    if (defined $slot && $s->{count}{$slot} > 1) {
-        if (defined(my $o = $s->{off}{$slot})) {
-            _fail($s, 'internal: an alias outside an array or hash') unless $in_slot;
-            $s->{buf} .= chr(ALIAS) . varint($o);
-            return;
-        }
-        my $at = length $s->{buf};
-        $s->{off}{$slot} = $at + 1;
-        _emit_value($s, $v, $weak, $depth);
-        vec($s->{buf}, $at, 8) |= TRACK_FLAG;
-        return;
-    }
-    if (defined $slot && $s->{o}{aliased_dedupe_strings} && !ref $v && _plain_string($v) && length($v) > 3) {
-        my $id = (utf8::is_utf8($v) ? 'u' : 'b') . $v;
-        if ($s->{scount}{$id} > 1) {
-            if (defined(my $o = $s->{soff}{$id})) {
+# A value; in a slot (an array element or hash value) $slot is its address
+# and $srep whether the slot may be met again.
+sub _emit ($s, $v, $slot, $srep, $rc, $weak, $depth) {
+    _depth($s, $depth + 1) if ref $v;
+    if (defined $slot) {
+        if ($srep) {
+            if (defined(my $o = $s->{off}{$slot})) {
                 $s->{buf} .= chr(ALIAS) . varint($o);
+                _track($s, $o);
                 return;
             }
-            my $at = length $s->{buf};
-            $s->{soff}{$id} = $at + 1;
-            _emit_string($s, $v);
-            vec($s->{buf}, $at, 8) |= TRACK_FLAG;
+            $s->{strong}{$slot} = 1;
+            $s->{off}{$slot} = _pos($s);
+            _emit_value($s, $v, $rc, $weak, $depth);
+            return;
+        }
+        if ($s->{o}{aliased_dedupe_strings} && _plain_string($v) && length($v) > 3) {
+            my $id = (utf8::is_utf8($v) ? 'u' : 'b') . $v;
+            if (defined(my $o = $s->{soff}{$id})) {
+                $s->{buf} .= chr(ALIAS) . varint($o);
+                _track($s, $o);
+                return;
+            }
+            $s->{soff}{$id} = _pos($s);
+            _emit_value_string($s, $v);
             return;
         }
     }
-    _emit_value($s, $v, $weak, $depth);
+    _emit_value($s, $v, $rc, $weak, $depth);
     return;
 }
 
@@ -279,107 +330,135 @@ sub _unknown ($s, $v, $what) {
     return;
 }
 
-my %KNOWN_REF = map { $_ => 1 } qw(ARRAY HASH SCALAR REF VSTRING);
+my %REF_KIND = (ARRAY => 1, HASH => 2, SCALAR => 3, REF => 3, VSTRING => 3);
 
-sub _emit_value ($s, $v, $weak, $depth) {
+sub _emit_value ($s, $v, $rc, $weak, $depth) {
     return _emit_scalar($s, $v) unless ref $v;
-    my $ra    = refaddr $v;
+    my $o     = $s->{o};
     my $class = blessed $v;
-    if (defined $class && _is_value_class($v)) {
-        _fail($s, "a weak reference to a $class value cannot stay weak") if $weak;
-        return _emit_big($s, $v);
+    if (defined $class) {
+        if (_is_value_class($v)) {
+            _fail($s, "a weak reference to a $class value cannot stay weak") if $weak;
+            $s->{buf} .= _big_item($v, 0);
+            return;
+        }
+        if (re::is_regexp($v)) {
+            _fail($s, 'a weak reference to a regexp cannot stay weak') if $weak;
+            _emit_class($s, OBJECT, OBJECTV, $class) if $class ne 'Regexp' && !$o->{no_bless_objects};
+            my ($pat, $mods) = re::regexp_pattern($v);
+            $s->{buf} .= chr(REGEXP);
+            _emit_string($s, $pat);
+            _emit_string($s, $mods);
+            return;
+        }
     }
-    if (defined $class && re::is_regexp($v)) {
-        _fail($s, 'a weak reference to a regexp cannot stay weak') if $weak;
-        _emit_class($s, OBJECT, OBJECTV, $class) if $class ne 'Regexp' && !$s->{o}{no_bless_objects};
-        my ($pat, $mods) = re::regexp_pattern($v);
-        $s->{buf} .= chr(REGEXP);
-        _emit_string($s, $pat);
-        _emit_string($s, $mods);
+    my $ra   = refaddr $v;
+    my $kind = $REF_KIND{ reftype $v } // 0;
+    if ($kind == 3 && ($ra == $UNDEF_ADDR || $ra == $YES_ADDR || $ra == $NO_ADDR)) {
+        $s->{buf} .= chr(WEAKEN) if $weak;
+        $s->{buf} .= chr(REFN) . chr($ra == $UNDEF_ADDR ? CANONICAL_UNDEF : $ra == $YES_ADDR ? TRUE : FALSE);
         return;
     }
-    if (($s->{o}{undef_unknown} || $s->{o}{stringify_unknown}) && !$KNOWN_REF{ reftype $v }
-        && !(defined $class && !$s->{o}{no_bless_objects} && $s->{frozen}{$ra})) {
+    my $rep = $rc > 1 || $s->{weak}{$ra};
+    my $frozen;
+    if (!($rep && defined $s->{off}{$ra}) && defined $class) {
+        _fail($s, "found an object of class '$class' and croak_on_bless is set") if $o->{croak_on_bless};
+        _fail($s, "found an object of class '$class' and refuse_objects is set") if $o->{refuse_objects};
+        if ($o->{freeze_callbacks} && !$o->{no_bless_objects} && $v->can('FREEZE')) {
+            $frozen = [ $v->FREEZE('Steriol') ];
+            $s->{frozen}{$ra} = $frozen if $rep;
+        }
+    }
+    elsif ($rep && $s->{frozen}{$ra} && defined $class && !$o->{no_bless_objects}) {
+        $frozen = $s->{frozen}{$ra};
+    }
+    if (!$kind && ($o->{undef_unknown} || $o->{stringify_unknown}) && !(defined $class && $frozen)) {
         return _unknown($s, $v, 'a ' . reftype($v) . ' reference');
     }
     if ($weak) {
-        _fail($s, 'a weak reference to data that nothing in the data holds strongly: it would decode as undef')
-            unless $s->{strong}{$ra};
         $s->{buf} .= chr(WEAKEN);
+        $rep = 1;
+        push @{ $s->{pending} }, [ $ra, 'Steriol: a weak reference to data that nothing in the data holds'
+            . ' strongly: it would decode as undef at ' . _where($s) ] unless $s->{strong}{$ra};
     }
-    if ($s->{count}{$ra} > 1 && defined(my $o = $s->{off}{$ra})) {
+    elsif ($rep) {
+        $s->{strong}{$ra} = 1;
+    }
+    if ($rep && defined(my $off = $s->{off}{$ra})) {
         _fail($s, 'a FREEZE result refers back to its own object') if $s->{thawing}{$ra};
-        $s->{buf} .= chr(REFP) . varint($o);
+        $s->{buf} .= chr(REFP) . varint($off);
+        _track($s, $off);
         return;
     }
-    my $repeated = $s->{count}{$ra} > 1;
-    if (defined $class && !$s->{o}{no_bless_objects}) {
-        if (my $frozen = $s->{frozen}{$ra}) {
-            my $at = length $s->{buf};
-            $s->{off}{$ra} = $at + 1 if $repeated;
+    if (defined $class && !$o->{no_bless_objects}) {
+        if ($frozen) {
             _emit_class($s, OBJECT_FREEZE, OBJECTV_FREEZE, $class);
-            vec($s->{buf}, $at, 8) |= TRACK_FLAG if $repeated;
-            local $s->{thawing}{$ra} = 1;
             push @{ $s->{path} }, '->FREEZE';
-            _emit_ref($s, $frozen, refaddr($frozen), 0, $depth + 1);
+            _depth($s, $depth + 2);
+            my @e = _array_entries($s, $frozen);
+            # met again: the object is the array of its FREEZE results, as
+            # in Sereal; the OBJECT_FREEZE tag is the slot holding it
+            local $s->{thawing}{$ra} = 1 if $rep;
+            if (@e < 16 && !$o->{canonical_refs} && !$rep) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
+            else {
+                $s->{buf} .= chr(REFN);
+                $s->{off}{$ra} = _pos($s) if $rep;
+                $s->{buf} .= chr(ARRAY) . varint(scalar @e);
+            }
+            _emit_elements($s, \@e, $depth + 1);
             pop @{ $s->{path} };
             return;
         }
         _emit_class($s, OBJECT, OBJECTV, $class);
     }
-    _emit_ref($s, $v, $ra, $repeated, $depth);
-    return;
-}
-
-sub _emit_ref ($s, $v, $ra, $repeated, $depth) {
-    my $type = reftype $v;
-    if ($type eq 'ARRAY') {
-        my @e = _array_entries($v);
-        if ($repeated) {
+    my $long = $rep || $o->{canonical_refs};
+    if ($kind == 1) {
+        my @e = _array_entries($s, $v);
+        if (!$long && @e < 16) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
+        else {
             $s->{buf} .= chr(REFN);
-            $s->{off}{$ra} = _pos($s);
-            $s->{buf} .= chr(ARRAY | TRACK_FLAG) . varint(scalar @e);
+            $s->{off}{$ra} = _pos($s) if $rep;
+            $s->{buf} .= chr(ARRAY) . varint(scalar @e);
         }
-        elsif (@e < 16 && !$s->{o}{canonical_refs}) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
-        else            { $s->{buf} .= chr(REFN) . chr(ARRAY) . varint(scalar @e) }
-        for my $i (0 .. $#e) {
-            push @{ $s->{path} }, "->[$i]";
-            _emit($s, $e[$i][0], $e[$i][1], 1, $e[$i][2], $depth + 1);
-            pop @{ $s->{path} };
-        }
+        _emit_elements($s, \@e, $depth);
         return;
     }
-    if ($type eq 'HASH') {
-        my @e = _sorted_entries($s, $v);
-        if ($repeated) {
+    if ($kind == 2) {
+        my @e = _sorted_entries($s, $v, $o->{sort_keys});
+        if (!$long && @e < 16) { $s->{buf} .= chr(HASHREF_0 + @e) }
+        else {
             $s->{buf} .= chr(REFN);
-            $s->{off}{$ra} = _pos($s);
-            $s->{buf} .= chr(HASH | TRACK_FLAG) . varint(scalar @e);
+            $s->{off}{$ra} = _pos($s) if $rep;
+            $s->{buf} .= chr(HASH) . varint(scalar @e);
         }
-        elsif (@e < 16 && !$s->{o}{canonical_refs}) { $s->{buf} .= chr(HASHREF_0 + @e) }
-        else            { $s->{buf} .= chr(REFN) . chr(HASH) . varint(scalar @e) }
         for my $e (@e) {
             push @{ $s->{path} }, "->{$e->[0]}";
             _emit_key($s, $e->[0]);
-            _emit($s, $e->[1], $e->[2], 1, $e->[3], $depth + 1);
+            _emit($s, @$e[ 1 .. 5 ], $depth + 1);
             pop @{ $s->{path} };
         }
         return;
     }
-    if ($type eq 'SCALAR' || $type eq 'REF' || $type eq 'VSTRING') {
+    if ($kind == 3) {
         $s->{buf} .= chr(REFN);
-        if    ($ra == $UNDEF_ADDR) { $s->{buf} .= chr(CANONICAL_UNDEF); return }
-        elsif ($ra == $YES_ADDR)   { $s->{buf} .= chr(TRUE);            return }
-        elsif ($ra == $NO_ADDR)    { $s->{buf} .= chr(FALSE);           return }
-        my $at = length $s->{buf};
-        $s->{off}{$ra} = $at + 1 if $repeated;
+        $s->{off}{$ra} = _pos($s) if $rep;
         push @{ $s->{path} }, '->$*';
-        _emit_value($s, $$v, isweak($$v), $depth + 1);
+        _emit($s, $$v, undef, 0, _rc($$v), isweak($$v), $depth + 1);
         pop @{ $s->{path} };
-        vec($s->{buf}, $at, 8) |= TRACK_FLAG if $repeated;
         return;
     }
-    _fail($s, "cannot encode a $type reference");
+    _fail($s, 'cannot encode a ' . reftype($v) . ' reference');
+}
+
+# The elements of an array, at the array's depth.
+sub _emit_elements ($s, $e, $depth) {
+    for my $i (0 .. $#$e) {
+        push @{ $s->{path} }, "->[$i]";
+        if ($e->[$i]) { _emit($s, @{ $e->[$i] }, $depth + 1) }
+        else          { $s->{buf} .= chr(UNDEF) }
+        pop @{ $s->{path} };
+    }
+    return;
 }
 
 sub _emit_class ($s, $tag, $vtag, $class) {
@@ -394,22 +473,43 @@ sub _emit_class ($s, $tag, $vtag, $class) {
 }
 
 sub _emit_key ($s, $k) {
-    my $id = (utf8::is_utf8($k) ? 'u' : 'b') . $k;
-    if (!$s->{o}{no_shared_hashkeys} && length($k) > 3) {
+    if ($s->{o}{no_shared_hashkeys}) { _emit_string($s, $k); return }
+    _emit_shared_string($s, $k, 1);
+    return;
+}
+
+# A string through the string table: a COPY of an equal earlier one, or
+# the string, entered in the table. A string value takes part when it is
+# longer than 3 characters; a hash key always, and its COPY is written
+# when it is not longer than the key (as Sereal does).
+sub _emit_shared_string ($s, $str, $key) {
+    if ($key || length($str) > 3) {
+        my $u  = utf8::is_utf8($str);
+        my $id = ($u ? 'u' : 'b') . $str;
         if (defined(my $o = $s->{keys}{$id})) {
-            $s->{buf} .= chr(COPY) . varint($o);
+            my $n = $u ? do { my $b = $str; utf8::encode($b); length $b } : length $str;
+            if (!$key || length(varint($o)) <= (!$u && $n < 32 ? $n : length(varint($n)) + $n)) {
+                $s->{buf} .= chr(COPY) . varint($o);
+                return;
+            }
+            _emit_string($s, $str);
             return;
         }
         $s->{keys}{$id} = _pos($s);
     }
-    _emit_string($s, $k);
+    _emit_string($s, $str);
+    return;
+}
+
+sub _check_text ($s, $str) {
+    _fail($s, 'a string with a surrogate or a code point above U+10FFFF is not UTF-8')
+        if $str =~ /[\x{D800}-\x{DFFF}]|[^\x{0}-\x{10FFFF}]/;
     return;
 }
 
 sub _emit_string ($s, $str) {
     if (utf8::is_utf8($str)) {
-        _fail($s, 'a string with a surrogate or a code point above U+10FFFF is not UTF-8')
-            if $str =~ /[\x{D800}-\x{DFFF}]|[^\x{0}-\x{10FFFF}]/;
+        _check_text($s, $str);
         utf8::encode($str);
         $s->{buf} .= chr(STR_UTF8) . varint(length $str) . $str;
         return;
@@ -421,34 +521,42 @@ sub _emit_string ($s, $str) {
 
 sub _iv_flags ($v) { B::svref_2object(\$v)->FLAGS }
 
-sub _emit_int ($s, $n) {
-    if ($n >= 0) {
-        $s->{buf} .= $n < 16 ? chr($n) : chr(VARINT) . varint($n);
-    }
-    else {
-        $s->{buf} .= $n >= -16 ? chr(32 + $n) : chr(NEG_VARINT) . varint(~$n + 1);
-    }
-    return;
+sub _int_item ($n) {
+    return $n < 16 ? chr($n) : chr(VARINT) . varint($n) if $n >= 0;
+    return $n >= -16 ? chr(32 + $n) : chr(NEG_VARINT) . varint(~$n + 1);
 }
 
-sub _emit_bigint ($s, $n) {
-    return _emit_int($s, 0 + $n->bstr) if $n->bcmp(~0) <= 0 && $n->bcmp(-(~0 >> 1) - 1) >= 0;
-    $s->{buf} .= $n->is_neg ? chr(NEG_VARINT) . varint($n->copy->babs) : chr(VARINT) . varint($n);
-    return;
+sub _emit_int ($s, $n) { $s->{buf} .= _int_item($n); return }
+
+sub _bigint_item ($n) {
+    return _int_item(0 + $n->bstr) if $n->bcmp(~0) <= 0 && $n->bcmp(-(~0 >> 1) - 1) >= 0;
+    return $n->is_neg ? chr(NEG_VARINT) . varint($n->copy->babs) : chr(VARINT) . varint($n);
 }
 
-sub _emit_big ($s, $v) {
-    my $class = ref $v;
-    if ($v->is_nan) { $s->{buf} .= chr(DOUBLE) . pack('d<', 9**9**9 / 9**9**9); return }
-    if ($v->is_inf) { $s->{buf} .= chr(DOUBLE) . pack('d<', $v->is_neg ? -9**9**9 : 9**9**9); return }
+# A double: FLOAT when it is a float exactly (bit for bit through a float
+# and back), else DOUBLE.
+sub _float_item ($x) {
+    my $f = pack('f<', $x);
+    return chr(FLOAT) . $f if pack('d<', unpack('f<', $f)) eq pack('d<', $x);
+    return chr(DOUBLE) . pack('d<', $x);
+}
+
+# The item of a Math::BigInt (or on the rud1 page a Math::BigRat) value;
+# undef for a NaN on the rud1 page, which has none.
+sub _big_item ($v, $rud1) {
+    if ($v->is_nan) {
+        return undef if $rud1;
+        return _float_item(9**9**9 / 9**9**9);
+    }
+    if ($v->is_inf) {
+        return chr($v->is_neg ? R_NEG_INF : R_POS_INF) if $rud1;
+        return _float_item($v->is_neg ? -9**9**9 : 9**9**9);
+    }
     if ($v->isa('Math::BigRat')) {
-        return _emit_bigint($s, $v->numerator) if $v->is_int;
-        $s->{buf} .= chr(R_RATIONAL);
-        _emit_bigint($s, $v->numerator);
-        _emit_bigint($s, $v->denominator);
-        return;
+        return _bigint_item($v->numerator) if $v->is_int;
+        return chr(R_RATIONAL) . _bigint_item($v->numerator) . _bigint_item($v->denominator);
     }
-    return _emit_bigint($s, $v);
+    return _bigint_item($v);
 }
 
 sub _emit_scalar ($s, $v) {
@@ -463,27 +571,42 @@ sub _emit_scalar ($s, $v) {
         return;
     }
     if (builtin::created_as_number($v)) {
-        my $f = _iv_flags($v);
-        return _emit_int($s, $v) if $f & B::SVf_IOK;
-        $s->{buf} .= chr(DOUBLE) . pack('d<', $v);
+        return _emit_int($s, $v) if _iv_flags($v) & B::SVf_IOK;
+        $s->{buf} .= _float_item($v);
         return;
     }
     _emit_value_string($s, $v);
     return;
 }
 
-# A string value: a COPY of an equal earlier string under dedupe_strings
-# (and aliased_dedupe_strings, where no ALIAS is possible).
+# A string value: on the rud1 page in chunks above chunk_size; else a COPY
+# of an equal earlier string under dedupe_strings (and
+# aliased_dedupe_strings, where no ALIAS is possible).
 sub _emit_value_string ($s, $str) {
-    my $o = $s->{o};
-    if (($o->{dedupe_strings} || $o->{aliased_dedupe_strings}) && length($str) > 3) {
-        my $id = (utf8::is_utf8($str) ? 'u' : 'b') . $str;
-        if (defined(my $off = $s->{keys}{$id})) {
-            $s->{buf} .= chr(COPY) . varint($off);
+    my $o  = $s->{o};
+    my $cs = $o->{chunk_size};
+    if ($cs && $s->{page} == PAGE_RUD1) {
+        my $text  = utf8::is_utf8($str);
+        my $bytes = $str;
+        if ($text) { _check_text($s, $str); utf8::encode($bytes) }
+        my $n = length $bytes;
+        if ($n > $cs) {
+            my @chunks;
+            my $at = 0;
+            while ($at < $n) {
+                my $k = $n - $at > $cs ? $cs : $n - $at;
+                if ($text && $at + $k < $n) {
+                    $k-- while (ord(substr($bytes, $at + $k, 1)) & 0xC0) == 0x80;
+                }
+                push @chunks, substr($bytes, $at, $k);
+                $at += $k;
+            }
+            $s->{buf} .= chr($text ? R_CHUNKED_STR_UTF8 : R_CHUNKED_BINARY) . varint(scalar @chunks);
+            $s->{buf} .= chr($text ? STR_UTF8 : BINARY) . varint(length $_) . $_ for @chunks;
             return;
         }
-        $s->{keys}{$id} = _pos($s);
     }
+    if ($o->{dedupe_strings} || $o->{aliased_dedupe_strings}) { _emit_shared_string($s, $str, 0); return }
     _emit_string($s, $str);
     return;
 }
@@ -503,8 +626,7 @@ sub _r_fail ($s, $what) {
     _fail($s, "the rud1 page has no form for $what");
 }
 
-sub _r_emit ($s, $v, $depth, $weak) {
-    _depth($s, $depth + (ref $v ? 1 : 0));
+sub _r_emit ($s, $v, $depth, $weak, $rc) {
     if (!ref $v) {
         if (!defined $v) { $s->{buf} .= chr(UNDEF); return }
         if (builtin::is_bool($v)) { $s->{buf} .= chr($v ? YES : NO); return }
@@ -518,6 +640,7 @@ sub _r_emit ($s, $v, $depth, $weak) {
         utf8::upgrade($v);
         return _emit_value_string($s, $v);
     }
+    _depth($s, $depth + 1);
     _r_fail($s, 'a weak reference') if $weak;
     my $ra = refaddr $v;
     _r_fail($s, 'a cycle: rud1 values are trees of values') if $s->{onstack}{$ra};
@@ -525,16 +648,15 @@ sub _r_emit ($s, $v, $depth, $weak) {
     my $class = blessed $v;
     if (defined $class) {
         if (_is_value_class($v, 1)) {
-            if ($v->is_nan) { _r_fail($s, 'NaN') }
-            if ($v->is_inf) { $s->{buf} .= chr($v->is_neg ? R_NEG_INF : R_POS_INF); return }
-            return _emit_big($s, $v);
+            $s->{buf} .= _big_item($v, 1) // _r_fail($s, 'NaN');
+            return;
         }
         if ($class eq 'Steriol::Exact') {
             my @a = $v->args;
             $s->{buf} .= chr(R_EXACT) . varint($v->op_id) . varint(scalar @a);
             for my $i (0 .. $#a) {
                 push @{ $s->{path} }, "->args($i)";
-                _r_emit($s, $a[$i], $depth + 1, 0);
+                _r_emit($s, $a[$i], $depth + 1, 0, 0);
                 pop @{ $s->{path} };
             }
             return;
@@ -543,7 +665,7 @@ sub _r_emit ($s, $v, $depth, $weak) {
             $s->{buf} .= chr(R_TYPED);
             _r_str($s, $v->type);
             push @{ $s->{path} }, '->value';
-            _r_emit($s, $v->value, $depth + 1, 0);
+            _r_emit($s, $v->value, $depth + 1, 0, 0);
             pop @{ $s->{path} };
             return;
         }
@@ -559,7 +681,7 @@ sub _r_emit ($s, $v, $depth, $weak) {
             else { $s->{buf} .= chr(UNDEF) }
             defined $v->message_id ? _r_str($s, $v->message_id) : ($s->{buf} .= chr(UNDEF));
             push @{ $s->{path} }, '->data';
-            _r_emit($s, $v->data, $depth + 1, 0);
+            _r_emit($s, $v->data, $depth + 1, 0, 0);
             pop @{ $s->{path} };
             return;
         }
@@ -570,7 +692,9 @@ sub _r_emit ($s, $v, $depth, $weak) {
             return;
         }
         if ($class eq 'Steriol::Bytes') {
-            _emit_value_string($s, $v->bytes);
+            my $b = $v->bytes;
+            utf8::downgrade($b);
+            _emit_value_string($s, $b);
             return;
         }
         if ($class eq 'Steriol::Sint') {
@@ -581,31 +705,30 @@ sub _r_emit ($s, $v, $depth, $weak) {
     }
     my $type = reftype $v;
     if ($type eq 'ARRAY') {
-        my @e = _array_entries($v);
+        my @e = _array_entries($s, $v);
         $s->{buf} .= @e < 16 ? chr(ARRAYREF_0 + @e) : chr(ARRAY) . varint(scalar @e);
         for my $i (0 .. $#e) {
             push @{ $s->{path} }, "->[$i]";
-            _r_emit($s, $e[$i][0], $depth + 1, $e[$i][2]);
+            if ($e[$i]) { _r_emit($s, $e[$i][0], $depth + 1, $e[$i][4], 0) }
+            else        { $s->{buf} .= chr(UNDEF) }
             pop @{ $s->{path} };
         }
         return;
     }
     if ($type eq 'HASH') {
-        my @e = _hash_entries($v);
-        my $t = tied %$v;
-        @e = sort { $a->[0] cmp $b->[0] } @e unless ref $t && ref $t eq 'Steriol::Hash::Ordered';
+        my @e = _sorted_entries($s, $v, 2);
         $s->{buf} .= @e < 16 ? chr(HASHREF_0 + @e) : chr(HASH) . varint(scalar @e);
         for my $e (@e) {
             push @{ $s->{path} }, "->{$e->[0]}";
             my $k = $e->[0];
             utf8::upgrade($k);
             _emit_key($s, $k);
-            _r_emit($s, $e->[1], $depth + 1, $e->[3]);
+            _r_emit($s, $e->[1], $depth + 1, $e->[5], 0);
             pop @{ $s->{path} };
         }
         return;
     }
-    _r_fail($s, lc($type) eq 'scalar' || $type eq 'REF' ? 'a scalar reference: rud1 has no references' : "a $type reference");
+    _r_fail($s, $type eq 'SCALAR' || $type eq 'REF' ? 'a scalar reference: rud1 has no references' : "a $type reference");
 }
 
 sub _r_str ($s, $str) {
@@ -625,7 +748,8 @@ sub _r_float ($s, $x) {
     }
     $s->{buf} .= chr(R_TYPED);
     _r_str($s, 'f64');
-    return _emit_big($s, _exact_of_double($x));
+    $s->{buf} .= _big_item(_exact_of_double($x), 1);
+    return;
 }
 
 sub _exact_of_double ($x) {
@@ -684,7 +808,7 @@ L<Steriol::Encoder>, L<Steriol::Decoder::PP>, L<Steriol::Spec>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

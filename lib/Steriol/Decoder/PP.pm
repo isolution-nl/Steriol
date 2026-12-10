@@ -1,6 +1,8 @@
 package Steriol::Decoder::PP;
 
 use v5.36;
+use strict;
+use warnings;
 no warnings qw(recursion experimental::builtin experimental::refaliasing);
 use feature 'refaliasing';
 use Carp ();
@@ -224,7 +226,7 @@ sub _body ($self, $r, $page, $start, $end, $stream = 0) {
         r       => $sub,
         page    => $page,
         tracked => {},    # offset => slot (a reference)
-        tkind   => {},    # offset => slot | agg | value | pending
+        tkind   => {},    # offset => slot | agg | value (a thawed object)
         strings => {},    # offset => [ string, is_utf8 ]
         classes => {},    # offset => class name
         weak    => [],
@@ -392,7 +394,6 @@ sub _item ($s, $slot, $in_slot, @pads) {
     if ($t == REFP) {
         my $o = $r->varint;
         my $k = $s->{tkind}{$o} // $r->fail("REFP to offset $o, which holds no tracked item", $at);
-        $r->fail("REFP to offset $o, a frozen object still being thawed", $at) if $k eq 'pending';
         $$slot = $k eq 'value' ? ${ $s->{tracked}{$o} } : $s->{tracked}{$o};
         return;
     }
@@ -420,13 +421,16 @@ sub _item ($s, $slot, $in_slot, @pads) {
         $r->leave;
         $r->fail("OBJECT of class '$class' applied to something that is not a reference", $at)
             unless ref $$slot;
+        $r->fail("OBJECT of class '$class' applied to a reference to a read-only value", $at)
+            if !$s->{o}{no_bless_objects} && &Internals::SvREADONLY($$slot);
         if (re::is_regexp($$slot)) { bless $$slot, $class unless $s->{o}{no_bless_objects}; return }
         bless $$slot, $class unless $s->{o}{no_bless_objects};
         return;
     }
     if ($t == OBJECT_FREEZE || $t == OBJECTV_FREEZE) {
         my $class = _class($s, $t == OBJECTV_FREEZE, $at);
-        $s->{tkind}{$_} = 'pending' for @mine;
+        # A tracked ARRAY of the FREEZE results is the object (as in Sereal).
+        my $aoff = !$r->at_end && ($r->peek & 0x7f) == REFN ? _off($s, $r->pos + 1) : undef;
         my $args;
         $r->enter($at);
         _item($s, \$args, 0);
@@ -447,7 +451,10 @@ sub _item ($s, $slot, $in_slot, @pads) {
             }
             $$slot = $v;
         }
-        $s->{tkind}{$_} = 'value' for @mine;
+        if (defined $aoff && $s->{tkind}{$aoff}) {
+            $s->{tkind}{$aoff}   = 'value';
+            $s->{tracked}{$aoff} = $slot;
+        }
         return;
     }
     if ($t == REGEXP) {
@@ -649,29 +656,53 @@ sub _rational ($s, $at) {
     my $dt = $r->peek;
     $r->fail('the denominator of a RATIONAL is not an unsigned integer', $r->pos) unless _uint_tag($dt);
     _item($s, \$d, 0);
-    $r->fail("the denominator $d of a RATIONAL is not at least 2", $at) unless $d >= 2;
+    my ($q, $e) = _rational_of($n, $d);
+    $r->fail($e, $at) if defined $e;
+    return $q;
+}
+
+# The pure helpers below make a value from what was read, or give
+# (undef, the message); the XS decoder calls them too.
+
+sub _rational_of ($n, $d) {
+    return (undef, "the denominator $d of a RATIONAL is not at least 2") unless $d >= 2;
     my ($bn, $bd) = (Math::BigInt->new("$n"), Math::BigInt->new("$d"));
-    $r->fail("the RATIONAL $n/$d is not in lowest terms", $at)
+    return (undef, "the RATIONAL $n/$d is not in lowest terms")
         unless Math::BigInt::bgcd($bn->copy->babs, $bd)->is_one;
     return Math::BigRat->new($bn, $bd);
+}
+
+# The integer of the bytes of a varint: as it is (mode 0), negated (1) or
+# zigzag decoded (2).
+sub _big_varint ($bytes, $mode) {
+    my $v = Math::BigInt->bzero;
+    $v->blsft(7)->badd($_ & 0x7f) for reverse unpack('C*', $bytes);
+    return $v->bneg if $mode == 1;
+    return $v->is_odd ? $v->binc->brsft(1)->bneg : $v->brsft(1) if $mode == 2;
+    return $v;
 }
 
 my %RE_CACHE;
 
 sub _regexp ($s, $pat, $mods, $at) {
-    my $r = $s->{r};
+    my ($re, $e) = _regexp_of($pat, $mods);
+    $s->{r}->fail($e, $at) if defined $e;
+    return $re;
+}
+
+sub _regexp_of ($pat, $mods) {
     my %c;
     $c{$_}++ for split //, $mods;
     my $bad = $mods =~ /[^msixpndlua]/
         || grep({ ($c{$_} // 0) > 1 } qw(m s i p n d l u)) || ($c{x} // 0) > 2 || ($c{a} // 0) > 2
         || (grep { $c{$_} } qw(d l u a)) > 1;
-    $r->fail("invalid regexp modifiers '$mods'", $at) if $bad;
+    return (undef, "invalid regexp modifiers '$mods'") if $bad;
     $mods .= 'd' unless grep { $c{$_} } qw(d l u a);
     my $make = $RE_CACHE{$mods} //= eval "no warnings; sub { qr/\$_[0]/$mods }";    # the pattern is data: Perl's opinions on it are not the caller's warnings    ## no critic (ProhibitStringyEval)
     my $re = eval { $make->($pat) };
     unless ($re) {
         my $e = $@ =~ s/\s+at \(eval \d+\) line \d+.*//sr =~ s/\s+at \S+ line \d+.*//sr;
-        $r->fail("invalid regexp pattern: $e", $at);
+        return (undef, "invalid regexp pattern: $e");
     }
     return $re;
 }
@@ -681,16 +712,21 @@ my $VSTRING_RE = qr/\A(?:v[0-9][0-9_]*(?:\.[0-9][0-9_]*)*|[0-9][0-9_]*(?:\.[0-9]
 sub _vstring ($s, $id, $at) {
     my $r = $s->{r};
     my $n = $r->count('v-string length', $r->remaining);
-    my $spelling = $r->bytes($n);
-    $r->fail('a v-string spelling that is not a Perl v-string literal', $at) unless $spelling =~ $VSTRING_RE;
+    my ($v, $e) = _vstring_of($id, $r->bytes($n));
+    $r->fail($e, $at) if defined $e;
+    return $v;
+}
+
+sub _vstring_of ($id, $spelling) {
+    return (undef, 'a v-string spelling that is not a Perl v-string literal') unless $spelling =~ $VSTRING_RE;
     my $wide = 0;
     for my $c (split /\./, $spelling =~ s/\Av//r) {
         my $digits = $c =~ tr/_//dr;
-        $r->fail("a v-string component above 0x10FFFF in '$spelling'", $at)
+        return (undef, "a v-string component above 0x10FFFF in '$spelling'")
             if length($digits) > 7 || $digits > 0x10ffff;
         $wide = 1 if $digits > 127;
     }
-    $r->fail('the v-string id does not match its components', $at)
+    return (undef, 'the v-string id does not match its components')
         unless $wide == ($id == EXT_VSTRING_UTF8);
     my $v = do { no strict; no warnings; eval $spelling };    ## no critic (ProhibitStringyEval)
     return $v;
@@ -727,11 +763,8 @@ sub _rud1_item ($s, $t, $at, $slot) {
             push @args, $v;
         }
         $r->leave;
-        my $x = eval { Steriol::Exact->new($op, @args) };
-        unless ($x) {
-            my $e = $@ =~ s/\ASteriol::Exact: //r =~ s/ at \S+ line \d+.*//sr;
-            $r->fail($e, $at);
-        }
+        my ($x, $e) = _exact_of($op, @args);
+        $r->fail($e, $at) if defined $e;
         $$slot = $x;
         return;
     }
@@ -759,8 +792,8 @@ sub _rud1_item ($s, $t, $at, $slot) {
             unless $mk == UNDEF || ($mk == STR_UTF8 && !ref $mid);
         my ($data) = _child($s, 'data');
         $r->leave;
-        my $st = eval { Steriol::State->new(name => $name, origin => $origin, message_id => $mid, data => $data) };
-        $r->fail('an invalid STATE: ' . ($@ =~ s/\ASteriol::State: //r =~ s/ at \S+ line \d+.*//sr), $at) unless $st;
+        my ($st, $e) = _state_of($name, $origin, $mid, $data);
+        $r->fail($e, $at) if defined $e;
         $$slot = $st;
         return;
     }
@@ -771,9 +804,38 @@ sub _rud1_item ($s, $t, $at, $slot) {
         $$slot = Steriol::Packed->from_bytes($type, $r->bytes($n * $ty->[1], 'packed block'));
         return;
     }
+    if ($t == R_CHUNKED_BINARY || $t == R_CHUNKED_STR_UTF8) {
+        my $want = $t == R_CHUNKED_STR_UTF8 ? STR_UTF8 : BINARY;
+        my $n = $r->count('chunk count', int($r->remaining / 2));
+        my ($str, $total) = ('', 0);
+        for my $i (1 .. $n) {
+            my $cat = $r->pos;
+            my $tag = $r->byte;
+            $r->fail("chunk $i of $RUD1_TAG_NAME[$t] is not $RUD1_TAG_NAME[$want]", $cat) unless $tag == $want;
+            my $v = _string($s, $tag, $cat, _off($s, $cat));
+            $str .= $v->[0];
+            $total += $v->[1] ? do { my $b = $v->[0]; utf8::encode($b); length $b } : length $v->[0];
+        }
+        $r->check_string_length($total, $at);
+        utf8::upgrade($str) if $want == STR_UTF8;
+        $$slot = _string_value($s, [ $str, $want == STR_UTF8 ]);
+        return;
+    }
     my $name = $RUD1_TAG_NAME[$t];
     $r->fail("$name: the rud1 page has no references", $at) if $t == REFN || $t == REFP || $t == ALIAS;
     $r->fail("reserved tag $name on the rud1 page", $at);
+}
+
+sub _exact_of ($op, @args) {
+    my $x = eval { Steriol::Exact->new($op, @args) };
+    return $x if $x;
+    return (undef, $@ =~ s/\ASteriol::Exact: //r =~ s/ at \S+ line \d+.*//sr);
+}
+
+sub _state_of ($name, $origin, $mid, $data) {
+    my $st = eval { Steriol::State->new(name => $name, origin => $origin, message_id => $mid, data => $data) };
+    return $st if $st;
+    return (undef, 'an invalid STATE: ' . ($@ =~ s/\ASteriol::State: //r =~ s/ at \S+ line \d+.*//sr));
 }
 
 # The double a rational is exactly, or undef.
@@ -840,7 +902,7 @@ L<Steriol::Decoder>, L<Steriol::Encoder::PP>, L<Steriol::Spec>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

@@ -1,6 +1,8 @@
 package Steriol::Typed;
 
 use v5.36;
+use strict;
+use warnings;
 use Carp ();
 
 our $VERSION = '0.001';
@@ -60,7 +62,7 @@ L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">, L<rud1|https://rud1-lan
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

@@ -235,4 +235,41 @@ package Temp {
     like($@, qr/above U\+10FFFF is not UTF-8 at \$data->\[0\]/, 'code points above U+10FFFF are refused');
 }
 
+# --- one run: a callback runs once, also when the call fails --------------------
+package Counted {
+    our ($freeze, $thaw, $destroy) = (0, 0, 0);
+    sub new ($class) { bless { n => 1 }, $class }
+    sub FREEZE ($self, $s) { $freeze++; ($self->{n}) }
+    sub THAW ($class, $s, $n) { $thaw++; bless { n => $n }, $class }
+    sub DESTROY ($self) { $destroy++ }
+}
+{
+    my $o = Counted->new;
+    local ($Counted::freeze, $Counted::thaw, $Counted::destroy) = (0, 0, 0);
+    eval { Steriol::Encoder->new({ freeze_callbacks => 1 })->encode([ $o, $o, sub { 1 } ]) };
+    like($@, qr/\ASteriol: cannot encode a CODE reference at \$data->\[2\]/, 'an encode error after a FREEZE');
+    is($Counted::freeze, 1, 'FREEZE ran once');
+    my $doc = Steriol::Encoder->new({ freeze_callbacks => 1 })->encode([ $o, $o ]);
+    is($Counted::freeze, 2, 'FREEZE runs once per object, not per reference');
+    $doc .= "\x01";    # one byte too many: an error after the THAW
+    eval { Steriol::Decoder->new->decode($doc) };
+    like($@, qr/\ASteriol: bytes after the root value/, 'a decode error after a THAW');
+    is($Counted::thaw, 1, 'THAW ran once');
+    is($Counted::destroy, 1, 'the thawed object was destroyed once');
+}
+{
+    # a frozen object and a reference to a variable holding it
+    my $o = Counted->new;
+    my $v = $o;
+    my $enc = Steriol::Encoder->new({ freeze_callbacks => 1 });
+    for my $case ([ 'object first', [ $v, \$v, \$v ] ], [ 'reference first', [ \$v, $v, \$v ] ]) {
+        my ($name, $data) = @$case;
+        my $d = Steriol::Decoder->new->decode($enc->encode($data));
+        my ($obj, $ref) = $name eq 'object first' ? @$d[ 0, 1 ] : @$d[ 1, 0 ];
+        isa_ok($obj, 'Counted', "$name: the object");
+        is(refaddr($$ref), refaddr($obj), "$name: the reference holds that object");
+        is(refaddr($d->[2]), refaddr($ref), "$name: one variable");
+    }
+}
+
 done_testing;

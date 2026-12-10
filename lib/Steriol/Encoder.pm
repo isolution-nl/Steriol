@@ -1,6 +1,8 @@
 package Steriol::Encoder;
 
 use v5.36;
+use strict;
+use warnings;
 
 our $VERSION = '0.001';
 $Carp::Internal{ +__PACKAGE__ }++;
@@ -105,6 +107,10 @@ without calling C<FREEZE>).
 Call C<< $obj->FREEZE("Steriol") >> on objects whose class has a
 C<FREEZE> method, and write the class and the results as
 OBJECT_FREEZE. The decoder calls C<< Class->THAW("Steriol", @results) >>.
+A FREEZE method may change the data being written: each array and hash
+is written with the elements it had when the encoder entered it (the XS
+backend keeps the elements themselves, so a scalar changed in place is
+written changed; the PP backend keeps their values).
 
 =item C<max_recursion_depth>
 
@@ -112,15 +118,71 @@ The deepest nesting written, in references followed (C<[[1]]> is 2 deep); defaul
 
 =item C<canonical>
 
-Write plain hashes with their keys sorted, so equal data gives equal
-documents. Hashes tied to L<Steriol::Hash::Ordered> keep their order. The
-rud1 page always sorts plain hashes.
+Sets the defaults of C<sort_keys> (1) and C<canonical_refs> (1), as in
+Sereal, so equal data gives equal documents. The rud1 page always sorts
+plain hashes.
+
+=item C<sort_keys>
+
+The order of a plain hash's keys: 0 as Perl keeps them (the default), 1
+by the length of the key's bytes, then the bytes, 2 in C<cmp> order, 3
+in reverse C<cmp> order. Hashes tied to L<Steriol::Hash::Ordered> keep
+their order.
+
+=item C<canonical_refs>
+
+Write every array and hash reference in its long form (REFN ARRAY,
+REFN HASH), never as ARRAYREF or HASHREF: see L</"SHORT FORMS">.
 
 =item C<no_shared_hashkeys>
 
-Write every hash key in full instead of as a COPY of an earlier one.
+Write every hash key in full. Without it, a key equal to an earlier one
+is a COPY of it when the COPY is not longer than the key.
+
+=item C<dedupe_strings>
+
+Write a string value longer than 3 characters that equals an earlier one as
+a COPY of it.
+
+=item C<aliased_dedupe_strings>
+
+Write an array element or hash value that equals an earlier string
+longer than 3 characters as an ALIAS of it: the decoder gives one scalar.
+
+=item C<undef_unknown>, C<stringify_unknown>, C<warn_unknown>
+
+What has no form on the Perl page (code, globs, I/O handles) is an
+error by default; with C<undef_unknown> it is written as undef, with
+C<stringify_unknown> as its string. C<warn_unknown> 1 warns for each; -1
+warns except for objects that overload C<"">.
+
+=item C<chunk_size>
+
+On the rud1 page, a string or byte string longer than this many bytes
+(UTF-8 bytes for a string) is written in chunks of at most this many
+bytes, as CHUNKED_STR_UTF8 or CHUNKED_BINARY; a string's chunks end on
+whole code points. Default 1048576 (1 MiB); 0 writes every string in
+one piece; else at least 4.
+
+=item C<threads>
+
+C<auto> (the default) or a whole number; C<STERIOL_THREADS> in the
+environment overrides it.
 
 =back
+
+=head1 SHORT FORMS
+
+An array or hash that only one reference holds is written in the short
+form (ARRAYREF_n, HASHREF_n) when it has fewer than 16 elements, as
+Sereal does: whatever more than one reference holds (or a weak
+reference refers to) may be met again, so it gets the long form, whose
+tag a later REFP can point at. The count is Perl's own reference count,
+taken when C<encode> is called: data that is also held by a variable of
+the caller's, a temporary copy or a list being built is held twice, and
+gets the long form. Both forms decode to the same value. The encoder
+writes in one pass: a value is written when it is first met, and a
+second meeting sets the track flag of its tag in place.
 
 =head1 SEE ALSO
 
@@ -128,7 +190,7 @@ L<Steriol>, L<Steriol::Spec>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

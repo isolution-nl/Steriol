@@ -31,7 +31,6 @@ my %WHY = (
     xs       => "Sereal's C internals (ptable, custom ops, buffer growth, flags)",
     classes  => 'class allow and deny lists, paranoid mode: not in this release',
     alias    => 'alias_smallint, alias_varint_under, use_undef: not in this release',
-    refcount => "Steriol's output does not depend on reference counts: nothing for canonical_refs to fix",
     iterator => "encode resets the hash's each() iterator, as Perl's keys() does",
     freeze   => "FREEZE and THAW get the serializer name 'Steriol'",
     messages => "checks Sereal's error messages",
@@ -78,7 +77,6 @@ my %SKIP = map { my ($g, @f) = @$_; map { $_ => $g } @f } (
       map("Decoder/t/$_.t", qw(095_allow_classes 095_paranoid 937_regr_header_callback_input_mutation
         940_regr_constructor_cleanup)) ],
     [ alias => map("Decoder/t/$_.t", qw(070_alias_options 071_alias_reserealize 943_regr_bless_alias_cache)) ],
-    [ refcount => 'Encoder/t/022_canonical_refs.t' ],
     [ iterator => 'Encoder/t/045_each_iterator.t' ],
     [ freeze => 'Encoder/t/130_freezethaw.t' ],
     [ messages => 'Decoder/t/902_bad_input.t', 'Decoder/t/945_regr_limit_options.t' ],

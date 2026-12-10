@@ -1,6 +1,8 @@
 package Steriol::Exact;
 
 use v5.36;
+use strict;
+use warnings;
 use Carp ();
 use Scalar::Util qw(blessed);
 use Math::BigInt ();
@@ -384,7 +386,7 @@ L<rud1|https://rud1-lang.org>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

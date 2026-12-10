@@ -41,6 +41,10 @@ Numbers travel exactly. An integer of any size is a varint, so a Math::BigInt be
 
 The format is specified in [Steriol::Spec](https://metacpan.org/pod/Steriol::Spec). [Steriol::Encoder](https://metacpan.org/pod/Steriol::Encoder) and [Steriol::Decoder](https://metacpan.org/pod/Steriol::Decoder) use the XS backend when it was built, else the pure-Perl reference implementation; both give the same results.
 
+# COMPATIBILITY
+
+Every later Steriol decoder reads every earlier protocol version; a later encoder may write a newer one. So upgrade the readers first, then the writers.
+
 # FUNCTIONS
 
 Nothing is exported by default.
@@ -113,9 +117,13 @@ rud1 is a mostly functional programming language with exact numbers; see [https:
 
 [Steriol::Spec](https://metacpan.org/pod/Steriol::Spec), [Steriol::Encoder](https://metacpan.org/pod/Steriol::Encoder), [Steriol::Decoder](https://metacpan.org/pod/Steriol::Decoder), [Steriol::Plugin](https://metacpan.org/pod/Steriol::Plugin), [Steriol::Exact](https://metacpan.org/pod/Steriol::Exact), [Sereal](https://metacpan.org/pod/Sereal).
 
+# SUPPORT
+
+The source: [https://github.com/isolution-nl/Steriol](https://github.com/isolution-nl/Steriol) (git: [https://github.com/isolution-nl/Steriol.git](https://github.com/isolution-nl/Steriol.git)). Report bugs at [https://github.com/isolution-nl/Steriol/issues](https://github.com/isolution-nl/Steriol/issues); a security problem privately by email, as *SECURITY.md* says.
+
 # AUTHOR
 
-Ruud H.G. van Tol \<druid62@isolution.nl\>
+Ruud H.G. van Tol \<druud@cpan.org\>
 
 # COPYRIGHT AND LICENSE
 

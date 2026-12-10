@@ -1,6 +1,8 @@
 package Steriol::Writer;
 
 use v5.36;
+use strict;
+use warnings;
 use Carp ();
 use Steriol::Registry ();
 
@@ -114,7 +116,7 @@ L<Steriol::Reader>, L<Steriol::Plugin>, L<Steriol::Encoder>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

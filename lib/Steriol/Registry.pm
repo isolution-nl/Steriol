@@ -1,6 +1,8 @@
 package Steriol::Registry;
 
 use v5.36;
+use strict;
+use warnings;
 use Exporter 'import';
 use Carp ();
 use Math::BigInt ();
@@ -84,6 +86,8 @@ use constant {
     R_NEG_INF  => 0x33,
     R_RATIONAL => 0x36,
     R_SPAN     => 0x37,
+    R_CHUNKED_BINARY   => 0x39,
+    R_CHUNKED_STR_UTF8 => 0x3a,
 };
 
 my @SHARED_NAME;
@@ -107,8 +111,8 @@ our @PERL_TAG_NAME = @SHARED_NAME;
     CANONICAL_UNDEF FALSE TRUE);
 
 our @RUD1_TAG_NAME = @SHARED_NAME;
-@RUD1_TAG_NAME[ 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x36, 0x37 ] =
-    qw(EXACT TYPED STATE PACKED POS_INF NEG_INF RATIONAL SPAN);
+@RUD1_TAG_NAME[ 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x36, 0x37, 0x39, 0x3a ] =
+    qw(EXACT TYPED STATE PACKED POS_INF NEG_INF RATIONAL SPAN CHUNKED_BINARY CHUNKED_STR_UTF8);
 
 my @SHARED = qw(
     POS_0 NEG_16 VARINT ZIGZAG FLOAT DOUBLE UNDEF BINARY STR_UTF8 REFN REFP
@@ -120,7 +124,7 @@ my @PERL = qw(
     LONG_DOUBLE OBJECT OBJECTV WEAKEN REGEXP OBJECT_FREEZE OBJECTV_FREEZE
     CANONICAL_UNDEF FALSE TRUE @PERL_TAG_NAME
 );
-my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF R_RATIONAL R_SPAN
+my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF R_RATIONAL R_SPAN R_CHUNKED_BINARY R_CHUNKED_STR_UTF8
     RUD1_MODE_PLAIN RUD1_MODE_SPANS @RUD1_TAG_NAME);
 my @CORE = qw(MAGIC PROTOCOL_VERSION PAGE_PERL PAGE_RUD1 PAGE_BITS %PAGE
     tag_name page_name page_id page_bits varint zigzag);
@@ -310,7 +314,7 @@ L<Steriol::Spec>, L<Steriol::Plugin>, L<Steriol>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

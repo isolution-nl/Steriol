@@ -68,6 +68,8 @@ format's identity; it differs from every Sereal magic.
 =item VERSION-TYPE
 
 One byte. The low nibble is the protocol version, 1 for this document.
+Every later decoder reads every earlier protocol version; a newer
+version is for new decoders only, so readers upgrade before writers.
 The high nibble is the document type:
 
     0       raw: the body follows as is
@@ -280,8 +282,8 @@ track flag is not part of the id.
     36   reserved         0x0036   RATIONAL         0x0136
     37   reserved         0x0037   SPAN             0x0137
     38   FLOAT_128        0x0038   FLOAT_128        0x0138
-    39   CANONICAL_UNDEF  0x0039   reserved         0x0139
-    3a   FALSE            0x003a   reserved         0x013a
+    39   CANONICAL_UNDEF  0x0039   CHUNKED_BINARY   0x0139
+    3a   FALSE            0x003a   CHUNKED_STR_UTF8 0x013a
     3b   TRUE             0x003b   reserved         0x013b
     3c   NEG_VARINT       0x003c   NEG_VARINT       0x013c
     3d   PACKET_START     0x003d   PACKET_START     0x013d
@@ -312,7 +314,10 @@ ARRAY and HASH are the array and hash bodies themselves; they must
 directly follow a REFN (possibly with PAD bytes between), which makes the
 reference. ARRAYREF_n and HASHREF_n are a REFN plus an untracked ARRAY or
 HASH in one byte: a reference to an array or hash that nothing else
-refers to.
+refers to. An encoder that writes in one pass may use them only where
+nothing can refer to the array or hash later; the Perl encoder uses them
+for an array or hash that one strong reference holds and no weak
+reference refers to, as Sereal does.
 
 REFN followed by any other item is a reference to a scalar holding that
 item. REFP is another reference to the tracked item at its offset: for a
@@ -351,9 +356,13 @@ OBJECT_FREEZE is an object written by its class's C<FREEZE> method: the
 encoder calls C<< $object->FREEZE("Steriol") >> and writes the class and
 an array reference of the results. The decoder calls
 C<< Class->THAW("Steriol", @results) >> and uses what it returns. THAW
-runs when its item has been read (children first). A REFP to a tracked
-OBJECT_FREEZE item gives THAW's result; a REFP from inside the frozen data
-to its own object is an error.
+runs when its item has been read (children first). An object that is
+referred to again is written with its results in the long form, REFN
+ARRAY, and the ARRAY is the object, as in Sereal: a REFP to that tracked
+ARRAY gives THAW's result, outside the frozen data (from inside it, an
+encoder must not write one). A tracked OBJECT_FREEZE tag is, like any
+other item, the scalar holding the object: a REFP to it is a reference to
+that scalar.
 
 =head2 Other Perl tags
 
@@ -445,6 +454,21 @@ container, compressed by the method; offsets count in the uncompressed
 document. This form is not confirmed yet: a decoder must reject mode 1,
 and a SPAN in a mode 0 document.
 
+=item CHUNKED_BINARY 0x39, CHUNKED_STR_UTF8 0x3A
+
+    CHUNKED_BINARY   <COUNT-VARINT> [<BINARY>]...
+    CHUNKED_STR_UTF8 <COUNT-VARINT> [<STR_UTF8>]...
+
+A long C<bytes> or C<str> in pieces, so that an encoder can write it
+without holding it whole and a reader can stream it: the value is the
+concatenation of the chunks. Every chunk is a BINARY (0x26) or a STR_UTF8
+(0x27) respectively, no other string tag, and each STR_UTF8 chunk is
+valid UTF-8 by itself, so a chunk boundary never splits a code point. A
+count of 0 is the empty string. A decoder's string length limit applies
+to the whole. The Perl encoder writes a string longer than its
+C<chunk_size> option (default 1 MiB) in chunks of at most that many
+bytes.
+
 =item POS_INF 0x32, NEG_INF 0x33
 
 rud1's C<+oo> and C<-oo>, no payload.
@@ -484,8 +508,8 @@ with no padding.
 
 =item Strings
 
-STR_UTF8 and COPYs of it are rud1's C<str>; BINARY and SHORT_BINARY_n are
-rud1's C<bytes>.
+STR_UTF8, COPYs of it and CHUNKED_STR_UTF8 are rud1's C<str>; BINARY,
+SHORT_BINARY_n and CHUNKED_BINARY are rud1's C<bytes>.
 
 =item Lists and records
 
@@ -570,8 +594,9 @@ Plugins never mix within a document.
 The meaning of type bytes is per page. The Perl page keeps Sereal's tags
 and adds none: 0x36 and 0x37 stay reserved there. The rud1 page gives the
 Perl-only slots (0x2C, 0x2D, 0x30 to 0x33) to EXACT, TYPED, STATE,
-PACKED, POS_INF and NEG_INF, and Sereal's RESERVED_0 and RESERVED_1 (0x36,
-0x37) to RATIONAL and SPAN.
+PACKED, POS_INF and NEG_INF, Sereal's RESERVED_0 and RESERVED_1 (0x36,
+0x37) to RATIONAL and SPAN, and 0x39 and 0x3A to CHUNKED_BINARY and
+CHUNKED_STR_UTF8.
 
 =item 5.
 
@@ -623,8 +648,8 @@ and weak references without a strong holder are errors.
 =item 14.
 
 The rud1 page is new: value semantics without references, records with
-ordered fields, exact trees, typed values, states, packed arrays and the
-infinities.
+ordered fields, exact trees, typed values, states, packed arrays, chunked
+strings and the infinities.
 
 =back
 

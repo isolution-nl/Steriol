@@ -1,6 +1,8 @@
 package Steriol::Dump;
 
 use v5.36;
+use strict;
+use warnings;
 no warnings 'recursion';
 use Exporter 'import';
 use Carp ();
@@ -125,6 +127,10 @@ sub _item ($d, $depth) {
     my $perl = $page == PAGE_PERL;
     my @kids;
     my $desc;
+    unless ($perl) {    # as the decoder says it
+        $r->fail(tag_name($page, $t) . ': the rud1 page has no references', $at) if $t == REFN || $t == REFP || $t == ALIAS;
+        $r->fail('no extended tags are defined on the rud1 page', $at) if $t == EXTEND;
+    }
     if ($t <= 0x0f)    { $desc = $t }
     elsif ($t <= 0x1f) { $desc = $t - 32 }
     elsif ($t == VARINT) { $desc = $r->varint }
@@ -173,7 +179,7 @@ sub _item ($d, $depth) {
         elsif ($t == REGEXP) { @kids = 2 }
         elsif ($t == CANONICAL_UNDEF || $t == TRUE || $t == FALSE) { }
         elsif ($t == LONG_DOUBLE) {
-            my $n = $d->{ld} // $r->fail('LONG_DOUBLE without a declaration', $at);
+            my $n = $d->{ld} // $r->fail('LONG_DOUBLE without a LONG_DOUBLE declaration', $at);
             $desc = unpack('H*', $r->bytes($n, 'LONG_DOUBLE'));
         }
         else { $r->fail("reserved tag $name", $at) }
@@ -186,6 +192,18 @@ sub _item ($d, $depth) {
             my $n  = $r->count('argument count', $r->remaining);
             $desc = "$op->{name}, $n arguments";
             @kids = $n;
+        }
+        elsif ($t == R_CHUNKED_BINARY || $t == R_CHUNKED_STR_UTF8) {
+            my $n = $r->count('chunk count', int($r->remaining / 2));
+            _line($d, $at, $depth, "$name  $n chunk" . ($n == 1 ? '' : 's'));
+            my $want = $t == R_CHUNKED_STR_UTF8 ? STR_UTF8 : BINARY;
+            for my $i (1 .. $n) {
+                $r->fail("chunk $i of " . tag_name($page, $t) . ' is not ' . tag_name($page, $want), $r->pos)
+                    unless !$r->at_end && $r->peek == $want;
+                _item($d, $depth + 1);
+            }
+            $r->leave;
+            return;
         }
         elsif ($t == R_TYPED) { @kids = 2 }
         elsif ($t == R_STATE) { @kids = 4 }
@@ -254,7 +272,7 @@ L<steriol_dump>, L<Steriol::Spec>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

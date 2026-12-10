@@ -1,6 +1,9 @@
 Revision history for Steriol
 
-0.001  2026-12-10
+Newest first. Compatibility: every later Steriol decoder reads every
+earlier protocol version, so upgrade the readers before the writers.
+
+0.001  Unreleased
     - First release.
     - Steriol protocol 1: the format, specified in Steriol::Spec, a
       modified and incompatible derivative of the Sereal 7.00
@@ -12,9 +15,29 @@ Revision history for Steriol
       Steriol::Decoder::PP), behind Steriol::Encoder and Steriol::Decoder.
     - The XS backend (Steriol::Encoder::XS, Steriol::Decoder::XS), built
       when a C compiler is found: new MIT C, a Perl-free core in
-      src/steriol_core.h. Unusual cases go to the PP code, so both
-      backends give the same results and messages. STERIOL_PP=1 forces PP;
-      Steriol::XS->stats counts the hand-offs.
+      src/steriol_core.h. The C code does the Perl and rud1 pages itself,
+      errors included, with the PP code's documents, data, messages and
+      offsets: nothing runs twice (FREEZE, THAW, DESTROY once). Only
+      third-party pages, unknown headers and incremental decoding go to
+      the PP code, decided before anything runs. STERIOL_PP=1 forces PP;
+      Steriol::XS->stats counts hand-offs and errors.
+    - One-pass encoders (C and PP alike): a value is written when first
+      met; a second meeting sets the track flag of its tag in place.
+    - Sereal's sizes on the Perl page: ARRAYREF_n and HASHREF_n for an
+      array or hash that one reference holds (Perl's reference count);
+      FLOAT for a double that a float holds exactly; a hash key of any
+      length as a COPY when that is not longer; canonical sets
+      canonical_refs and sort_keys 1 (length, then bytes). A frozen
+      object met again is its REFN ARRAY of FREEZE results.
+    - rud1 page: CHUNKED_BINARY (0x39) and CHUNKED_STR_UTF8 (0x3A) for long
+      bytes and str; the encoder option chunk_size (default 1 MiB, 0 off).
+    - Errors from the C code name the caller's line, like the PP code's.
+    - FREEZE methods that change the data being written: with
+      freeze_callbacks, arrays and hashes are written as they were when
+      entered (XS keeps the elements themselves, PP their values).
+    - ithreads and fork: per-interpreter counters (MY_CXT); the worker
+      pool starts afresh in a forked child-process.
+    - steriol_dump knows every tag the decoders know (t/15-dump-gate.t).
     - The threads option: worker threads check large UTF-8 text when
       decoding (STERIOL_THREADS overrides; 0 is off).
     - Integers of any size, exact rationals, strict UTF-8, exact trees

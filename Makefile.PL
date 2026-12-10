@@ -37,33 +37,61 @@ else {
     print "No C compiler: the pure-Perl backend only.\n";
 }
 
+# For PAUSE: every package, by its file, at the distribution's version
+# (Steriol::Spec is POD only).
+my %provides = map {
+    my $file = 'lib/' . s{::}{/}gr . '.pm';
+    ($_ => { file => $file, version => '0.001' })
+} qw(
+    Steriol Steriol::Bytes Steriol::Decoder Steriol::Decoder::PP Steriol::Decoder::XS
+    Steriol::Dump Steriol::Encoder Steriol::Encoder::PP Steriol::Encoder::XS Steriol::Exact
+    Steriol::Hash::Ordered Steriol::Packed Steriol::Plugin Steriol::Reader Steriol::Registry
+    Steriol::Sint Steriol::State Steriol::Typed Steriol::Writer Steriol::XS
+);
+
 WriteMakefile(
     %xs,
     NAME             => 'Steriol',
-    AUTHOR           => 'Ruud H.G. van Tol <druid62@isolution.nl>',
+    AUTHOR           => 'Ruud H.G. van Tol <druud@cpan.org>',
     VERSION_FROM     => 'lib/Steriol.pm',
     ABSTRACT_FROM    => 'lib/Steriol.pm',
     LICENSE          => 'mit',
     MIN_PERL_VERSION => '5.036',
     EXE_FILES        => ['script/steriol_dump'],
     CONFIGURE_REQUIRES => {
+        'Config'              => 0,
+        'ExtUtils::CBuilder'  => 0,
         'ExtUtils::MakeMaker' => '6.64',
+        'File::Find'          => 0,
+    },
+    BUILD_REQUIRES => {
+        'ExtUtils::ParseXS' => 0,
     },
     PREREQ_PM => {
         'B'              => 0,
         'Carp'           => 0,
+        'constant'       => 0,
         'Exporter'       => 0,
+        'feature'        => 0,
         'Getopt::Long'   => 0,
         'Math::BigFloat' => 0,
         'Math::BigInt'   => 0,
         'Math::BigRat'   => 0,
+        'overload'       => 0,
         'POSIX'          => 0,
         'Pod::Usage'     => 0,
         'Scalar::Util'   => 0,
+        'strict'         => 0,
+        'warnings'       => 0,
+        'XSLoader'       => 0,
     },
     TEST_REQUIRES => {
+        'Config'     => 0,
         'File::Spec' => 0,
+        'Digest::SHA' => 0,
+        'File::Temp' => 0,
         'FindBin'    => 0,
+        'lib'        => 0,
         'Test::More' => '0.96',
     },
     META_MERGE => {
@@ -78,12 +106,17 @@ WriteMakefile(
             homepage   => 'https://rud1-lang.org',
         },
         prereqs => {
+            test => {
+                recommends => { 'threads' => 0 },
+            },
             develop => {
                 requires => { 'Test::Pod' => '1.41' },
-                recommends => { 'Test::Pod::Coverage' => '1.08', 'Pod::Coverage::TrustPod' => 0 },
+                recommends => { 'Test::Pod::Coverage' => '1.08', 'Pod::Coverage::TrustPod' => 0,
+                    'Sereal::Encoder' => 0, 'Sereal::Decoder' => 0 },
             },
         },
-        no_index => { directory => [qw(t xt maint)] },
+        no_index => { directory => [qw(t xt maint src)] },
+        provides => \%provides,
     },
     dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz' },
 );

@@ -94,7 +94,7 @@ use Steriol::Decoder;
     ok(!tied %$plain, 'the Perl page decodes plain hashes by default');
     is_deeply($plain, { zz => 1, aa => [2] }, 'same content');
     is(Steriol::Encoder->new({ canonical => 1 })->encode(\%o),
-       Steriol::Encoder->new->encode(\%o), 'canonical keeps an ordered hash in its order');
+       Steriol::Encoder->new({ canonical_refs => 1 })->encode(\%o), 'canonical keeps an ordered hash in its order');
 }
 
 done_testing;

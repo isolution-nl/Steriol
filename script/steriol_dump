@@ -1,5 +1,7 @@
 #!perl
 use v5.36;
+use strict;
+use warnings;
 use Getopt::Long qw(GetOptions);
 use Pod::Usage qw(pod2usage);
 use Steriol::Dump qw(dump_steriol);
@@ -85,7 +87,7 @@ L<Steriol::Dump>, L<Steriol::Spec>.
 
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

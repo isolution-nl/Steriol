@@ -13,7 +13,7 @@ use Steriol::Test qw(show);
 
 diag('backends: ' . Steriol::Encoder->backend . ', ' . Steriol::Decoder->backend);
 
-sub enc ($opt, $data) { Steriol::Encoder->new($opt)->encode($data) }
+sub enc { Steriol::Encoder->new($_[0])->encode($_[1]) }    # no copy: copies hold the data twice
 sub keys_of ($doc) {
     my $h = Steriol::Decoder->new({ ordered_hashes => 1 })->decode($doc);
     return join ',', (tied %$h)->keys_in_order;
@@ -24,7 +24,7 @@ my %h = (z => 1, aa => 2, b => 3, ccc => 4);
 is(keys_of(enc({ sort_keys => 1 }, \%h)), 'b,z,aa,ccc', 'sort_keys 1: by length, then bytes');
 is(keys_of(enc({ sort_keys => 2 }, \%h)), 'aa,b,ccc,z', 'sort_keys 2: cmp');
 is(keys_of(enc({ sort_keys => 3 }, \%h)), 'z,ccc,b,aa', 'sort_keys 3: reverse cmp');
-is(keys_of(enc({ canonical => 1 }, \%h)), 'aa,b,ccc,z', 'canonical sorts as sort_keys 2');
+is(keys_of(enc({ canonical => 1 }, \%h)), 'b,z,aa,ccc', 'canonical sorts as sort_keys 1, as in Sereal');
 my %u = ("\x{e9}" => 1, "\x{100}" => 2, 'e' => 3);
 is(keys_of(enc({ sort_keys => 2 }, \%u)), "e,\x{e9},\x{100}", 'sort_keys 2 compares characters');
 is(keys_of(enc({ sort_keys => 1 }, \%u)), "e,\x{e9},\x{100}", 'sort_keys 1 compares bytes, text as UTF-8');
@@ -38,7 +38,7 @@ is(unpack('H*', substr(enc({ canonical_refs => 1 }, {}), 7)), '282a00', 'canonic
 
 # --- dedupe_strings and aliased_dedupe_strings ----------------------------
 my @s = ('abcd', 'abcd', 'abc', 'abc');
-is(unpack('H*', substr(enc({ dedupe_strings => 1 }, \@s), 7)), '4464616263642f0263616263636162 63'
+is(unpack('H*', substr(enc({ dedupe_strings => 1 }, [@s]), 7)), '4464616263642f0263616263636162 63'
     =~ s/ //gr, 'dedupe_strings: a COPY for the second, short strings as they are');
 my $back = Steriol::Decoder->new->decode(enc({ aliased_dedupe_strings => 1 }, \@s));
 is(refaddr(\$back->[0]), refaddr(\$back->[1]), 'aliased_dedupe_strings: one scalar, aliased');

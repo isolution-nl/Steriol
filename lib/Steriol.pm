@@ -1,6 +1,8 @@
 package Steriol;
 
 use v5.36;
+use strict;
+use warnings;
 use Exporter 'import';
 use Steriol::Encoder;
 use Steriol::Decoder;
@@ -10,8 +12,9 @@ $Carp::Internal{ +__PACKAGE__ }++;
 our @EXPORT_OK = qw(encode_steriol decode_steriol looks_like_steriol);
 our %EXPORT_TAGS = (all => \@EXPORT_OK);
 
-sub encode_steriol ($data, $opt = undef) {
-    return Steriol::Encoder->new($opt)->encode($data);
+# No signature: a copy of $data would hold it twice (see "Short forms").
+sub encode_steriol {
+    return Steriol::Encoder->new($_[1])->encode($_[0]);
 }
 
 sub decode_steriol ($doc, $opt = undef) {
@@ -87,6 +90,12 @@ silently: a value Steriol cannot write is an error, not a gap.
 The format is specified in L<Steriol::Spec>. L<Steriol::Encoder> and
 L<Steriol::Decoder> use the XS backend when it was built, else the
 pure-Perl reference implementation; both give the same results.
+
+=head1 COMPATIBILITY
+
+Every later Steriol decoder reads every earlier protocol version; a
+later encoder may write a newer one. So upgrade the readers first, then
+the writers.
 
 =head1 FUNCTIONS
 
@@ -198,9 +207,16 @@ rud1 programs, and between rud1 and Perl.
 L<Steriol::Spec>, L<Steriol::Encoder>, L<Steriol::Decoder>,
 L<Steriol::Plugin>, L<Steriol::Exact>, L<Sereal>.
 
+=head1 SUPPORT
+
+The source: L<https://github.com/isolution-nl/Steriol> (git:
+L<https://github.com/isolution-nl/Steriol.git>). Report bugs at
+L<https://github.com/isolution-nl/Steriol/issues>; a security problem
+privately by email, as F<SECURITY.md> says.
+
 =head1 AUTHOR
 
-Ruud H.G. van Tol E<lt>druid62@isolution.nlE<gt>
+Ruud H.G. van Tol E<lt>druud@cpan.orgE<gt>
 
 =head1 COPYRIGHT AND LICENSE
 

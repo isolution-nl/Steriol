@@ -147,8 +147,8 @@ my @CASES = (
         'nesting deeper than max_recursion_depth (10000)', 10007 ],
     [ 'rud1 reserved tag',    $R . "\x24",
         'reserved tag RESERVED_0x24 on the rud1 page', 7 ],
-    [ 'rud1 Perl-only tag',   $R . "\x39",
-        'reserved tag RESERVED_0x39 on the rud1 page', 7 ],
+    [ 'rud1 Perl-only tag',   $R . "\x3b",
+        'reserved tag RESERVED_0x3b on the rud1 page', 7 ],
     [ 'rud1 REFN',            $R . "\x28\x01",
         'REFN: the rud1 page has no references', 7 ],
     [ 'rud1 ALIAS',           $R . "\x41\x2e\x01",
@@ -195,7 +195,7 @@ for my $c (@CASES) {
 }
 
 # --- limits ---------------------------------------------------------------
-my $nested = Steriol::Encoder->new->encode([[[[[1]]]]]);
+my $nested = "=\xF3tl\x01\x00\x00" . "\x41" x 5 . "\x01";    # [[[[[1]]]]], short forms
 ok(eval { Steriol::Decoder->new({ max_recursion_depth => 5 })->decode($nested); 1 }, 'depth 5 is allowed');
 eval { Steriol::Decoder->new({ max_recursion_depth => 4 })->decode($nested) };
 like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(4\) at byte offset \d+/, 'decoder depth limit');
