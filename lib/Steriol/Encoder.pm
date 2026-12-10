@@ -4,7 +4,7 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # The backend: an XS one when it loads, unless STERIOL_PP is set; else PP.
@@ -93,11 +93,8 @@ C<"Sereal"> and its results are always a REFN ARRAY, and the last weak
 reference to data that nothing in the data holds strongly is written
 strong (its WEAKEN a PAD), so that the data survives; Steriol's own format
 refuses that weak reference instead. Only the Perl page exists there:
-another C<plugin> is an error. Document compression is not built yet:
-Sereal's C<compress>, C<snappy> and C<snappy_incr> are refused when true,
-and C<compress_threshold>, C<compress_level> and C<snappy_threshold>, which
-change nothing without compression, are accepted. Outside C<sereal> these
-six are unknown options.
+another C<plugin> is an error. Compressed, the document has Sereal's
+framing and width (see L</"COMPRESSION">).
 
 =item C<plugin>
 
@@ -201,7 +198,63 @@ one piece; else at least 4.
 C<auto> (the default) or a whole number; C<STERIOL_THREADS> in the
 environment overrides it.
 
+=item C<compress>
+
+Sereal's option, in Steriol documents and Sereal ones alike: 0 (no
+compression, the default), 1 (Snappy), 2 (zlib) or 3 (Zstandard); see
+L</"COMPRESSION">. Anything else is an error. When C<compress> is given,
+even as undef, it decides, and C<snappy> and C<snappy_incr> are ignored,
+as in Sereal.
+
+=item C<snappy>, C<snappy_incr>
+
+Sereal's older options: when true (and C<compress> is not given), Snappy.
+
+=item C<compress_threshold>
+
+A whole number: the body is compressed only when it is at least this many
+bytes long (the header not counted). Default 1024, as in Sereal.
+
+=item C<snappy_threshold>
+
+Sereal's older name of C<compress_threshold>, used only with C<snappy> or
+C<snappy_incr> and only when C<compress_threshold> is not given.
+
+=item C<compress_level>
+
+For zlib 1 to 9 (default 6), for Zstandard 1 to 22 (default 3); 0 or undef
+is the default; Snappy has no levels. Sereal::Encoder takes zlib level 10
+as 9; Steriol refuses it.
+
 =back
+
+=head1 COMPRESSION
+
+With C<compress> (or C<snappy>) the body of a document is compressed when
+it is at least C<compress_threshold> bytes long and the compressed body,
+its framing included, is shorter; else the document is written raw. The
+header, user metadata included, is never compressed. The decoder reads
+the document back whatever the threshold was.
+
+The methods come from the system's libraries: the XS backend uses the
+Snappy, zlib and Zstandard libraries found when it was built (none is
+bundled), the pure-Perl backend L<Compress::Snappy>, L<Compress::Zlib> (a core
+module) and L<Compress::Zstd> when they are installed. A method that is not there
+is an error at C<new> that names it and what is missing.
+
+In a Steriol document every varint of the framing is in its shortest form
+(see L<Steriol::Spec/"COMPRESSION">). Under C<< format => 'sereal' >> the
+document is the one Sereal::Encoder 7.012 writes, with its document type,
+its padded compressed-length varint of the same width, and the same choice
+of when to compress; Sereal::Decoder reads it and Steriol's decoders read
+Sereal::Encoder's. Its compressed bytes, though, are those of the library:
+Zstandard's are byte for byte Sereal::Encoder's with the same libzstd
+release; Sereal bundles its own Snappy and zlib code (csnappy, miniz),
+whose bytes differ from the system libraries' even where both decompress
+to the same body.
+
+The pure-Perl and the XS backend write the same bytes when they use the
+same library (both use the XS backend's codecs when it is loaded).
 
 =head1 NUMBERS AND STRINGS
 

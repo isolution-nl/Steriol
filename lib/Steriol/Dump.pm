@@ -10,8 +10,11 @@ use Steriol::Registry qw(:all);
 use Steriol::Reader;
 use Steriol::Exact;
 use Steriol::Packed;
+use Steriol::Compress ();
+# the XS backend's codecs, when it is built (Steriol::Compress uses them)
+BEGIN { eval { require Steriol::XS; 1 } unless $ENV{STERIOL_PP} }
 
-our $VERSION   = '0.001';
+our $VERSION   = '0.003';
 our @EXPORT_OK = qw(dump_steriol);
 
 # Returns the annotated dump as text; on a malformed document the lines
@@ -47,8 +50,12 @@ sub _document ($d) {
     $r->bytes(4);
     _line($d, 0, 0, 'MAGIC =\xF3tl');
     my $vt = $r->byte;
-    _line($d, 4, 0, sprintf('VERSION-TYPE version %d, type %d%s', $vt & 0x0f, $vt >> 4, $vt >> 4 ? '' : ' (raw)'));
-    $r->fail('this dumper reads raw Steriol 1 documents only', 4) unless $vt == PROTOCOL_VERSION;
+    my $type = $vt >> 4;
+    my %z = (2 => 'Snappy', 3 => 'zlib', 4 => 'Zstandard');
+    _line($d, 4, 0, sprintf('VERSION-TYPE version %d, type %d (%s)', $vt & 0x0f, $type,
+        $type ? $z{$type} ? "compressed ($z{$type})" : 'not raw' : 'raw'));
+    $r->fail('this dumper reads Steriol 1 documents of types 0, 2, 3 and 4 only', 4)
+        unless ($vt & 0x0f) == PROTOCOL_VERSION && ($type == 0 || $z{$type});
     my $page = $d->{page} = $r->byte;
     _line($d, 5, 0, sprintf('PAGE 0x%02x %s', $page, page_name($page)));
     $r->fail(sprintf('this dumper reads page bytes 0x00 and 0x04, not 0x%02x', $page), 5)
@@ -66,8 +73,48 @@ sub _document ($d) {
         }
         $r->fail('header suffix size mismatch', $start) unless $r->pos == $start + $slen;
     }
+    _inflate($d, $type, $z{$type}) if $type;
     push @{ $d->{out} }, '        -- body';
     _body($d, length $d->{doc});
+    return;
+}
+
+# The compression framing, then the body decompressed: the rest of the dump
+# reads a raw document of the header (type 0) and that body, so its
+# offsets past the header are those of the decompressed body.
+sub _inflate ($d, $type, $name) {
+    my $r    = $d->{r};
+    my $head = $r->pos;
+    my $size;
+    if ($type == Steriol::Compress::ZLIB) {
+        $size = $r->count('uncompressed length', 2**62);
+        _line($d, $head, 0, "UNCOMPRESSED-LENGTH $size");
+    }
+    my $at   = $r->pos;
+    my $clen = $r->count('compressed length', $r->remaining);
+    _line($d, $at, 0, "COMPRESSED-LENGTH $clen");
+    $at = $r->pos;
+    my $blob = $r->bytes($clen);
+    _line($d, $at, 0, "$clen bytes compressed with $name");
+    $r->fail('bytes after the compressed body') unless $r->at_end;
+    if (!defined $size) {
+        ($size, my $why) = Steriol::Compress::content_size($type, $blob);
+        $r->fail($why eq 'nosize' ? "the $name frame does not state its content size" : "the $name-compressed body is corrupt", $at)
+            unless defined $size;
+    }
+    if (my $why = Steriol::Compress::unavailable($type)) { $r->fail($why =~ s/compression/decompression/r, 4) }
+    $r->fail("the $name-compressed body of $clen bytes cannot hold its stated length of $size bytes", $at)
+        if $size > Steriol::Compress::most($type, $clen);
+    my ($body, $why) = Steriol::Compress::decompress($type, $blob, $size);
+    $r->fail($why eq 'trailing' ? "bytes after the end of the $name-compressed stream"
+        : $why eq 'length' ? "the $name-compressed body does not have its stated length of $size bytes"
+        : "the $name-compressed body is corrupt", $at) unless defined $body;
+    my $doc = substr($d->{doc}, 0, $head) . $body;
+    substr($doc, 4, 1) = chr(PROTOCOL_VERSION);
+    push @{ $d->{out} }, "        -- decompressed: $size bytes; below, offsets in the raw document of the header and that body";
+    $d->{doc} = $doc;
+    $d->{r} = Steriol::Reader->new(buffer => \$d->{doc});
+    $d->{r}->bytes($head);
     return;
 }
 

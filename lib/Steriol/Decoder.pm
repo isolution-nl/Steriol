@@ -4,7 +4,7 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # The backend: an XS one when it loads, unless STERIOL_PP is set; else PP.
@@ -54,19 +54,19 @@ pure-Perl backend. Both backends give the same results.
 
 The decoder also reads Sereal documents, as an independent conforming
 implementation of the Sereal format (which the Sereal Specification and
-Format License allows): raw documents of Sereal protocols 1 to 7, recognised
-by either of Sereal's magics, give what Sereal::Decoder 7.012 returns with
-the same options. THAW gets C<"Sereal">, and a weak reference whose
-referent nothing in the document holds is undef (Steriol's own documents
-refuse it). A compressed or checksummed Sereal document is an error naming
-its method (Snappy, zlib, Zstandard, a keyed checksum): document
-compression is not built yet. Two differences remain: a regexp without its
-object (written under Sereal's C<no_bless_objects>) comes back as a qr//,
-which Perl blesses into Regexp, where Sereal::Decoder gives a bare regexp
-reference; and the stricter checks of L<Steriol::Spec> (duplicate hash
-keys, trailing bytes, offsets to the wrong kind of item) apply to Sereal
-documents too. The XS backend reads protocols 2 to 7 itself and hands
-protocol 1, whose offsets count differently, to the reference code.
+Format License allows): documents of Sereal protocols 1 to 7, recognised
+by either of Sereal's magics, raw or compressed (see L</"COMPRESSION">),
+give what Sereal::Decoder 7.012 returns with the same options. THAW gets
+C<"Sereal">, and a weak reference whose referent nothing in the document
+holds is undef (Steriol's own documents refuse it). A checksummed Sereal
+document is an error naming its type: keyed checksums are not built yet.
+Two differences remain: a regexp without its object (written under
+Sereal's C<no_bless_objects>) comes back as a qr//, which Perl blesses
+into Regexp, where Sereal::Decoder gives a bare regexp reference; and the
+stricter checks of L<Steriol::Spec> (duplicate hash keys, trailing bytes,
+after a compressed body too, offsets to the wrong kind of item) apply to
+Sereal documents too. The XS backend reads protocols 2 to 7 itself and
+hands protocol 1, whose offsets count differently, to the reference code.
 
 =head1 METHODS
 
@@ -98,15 +98,16 @@ Reads only the header; the body is not looked at.
 
     Steriol::Decoder->looks_like_steriol($blob)
 
-The protocol version (1) when C<$blob> starts like a raw Steriol 1
-document, else the empty string. A cheap check, not a validation.
+The protocol version (1) when C<$blob> starts like a Steriol 1 document,
+raw or compressed, else the empty string. A cheap check, not a validation.
 
 =head2 looks_like_sereal
 
     Steriol::Decoder->looks_like_sereal($blob)
 
-The Sereal protocol version (1 to 7) when C<$blob> starts like a raw
-Sereal document, else the empty string. A cheap check, not a validation.
+The Sereal protocol version (1 to 7) when C<$blob> starts like a Sereal
+document, raw or compressed, else the empty string. A cheap check, not a
+validation.
 
 =head2 backend
 
@@ -158,7 +159,31 @@ Decode hashes as hashes tied to L<Steriol::Hash::Ordered>, keeping the
 written order. On by default for the rud1 page, whose records are
 ordered; off by default for the Perl page.
 
+=item C<refuse_snappy>, C<refuse_zlib>, C<refuse_zstd>
+
+Refuse documents compressed with that method, with Sereal's names and
+meaning.
+
+=item C<max_uncompressed_size>
+
+The longest body, in bytes, that the decoder will decompress; 0, the
+default, means no limit beyond what the compressed bytes can hold. The
+length a compressed body states is checked against both before anything
+is decompressed.
+
 =back
+
+=head1 COMPRESSION
+
+The decoder reads compressed documents, Steriol's and Sereal's (Snappy,
+zlib, Zstandard), whatever threshold or level wrote them: the XS backend
+with the system libraries found when it was built, the pure-Perl backend
+with L<Compress::Snappy>, L<Compress::Zlib> and L<Compress::Zstd>
+when they are installed (or the XS backend's codecs when it is loaded). A
+method that is not there is an error that names it, at byte offset 4 (the
+document type). C<decode_only_header> does not decompress anything. Error
+offsets in a compressed body count in the document of the header and the
+decompressed body.
 
 =head1 SEE ALSO
 

@@ -9,7 +9,7 @@ use Math::BigInt ();
 use Math::BigRat ();
 use Math::BigFloat ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 
 # The operation table of num.exact: id, OpenMath symbol, minimum and
 # maximum argument count (undef: no maximum).

@@ -39,6 +39,8 @@ Steriol is a binary serialization format with two built-in pages. Every document
 
 Numbers travel exactly. An integer of any size is a varint, so a Math::BigInt beyond 64 bits keeps every digit; on the rud1 page a Math::BigRat is a RATIONAL in lowest terms; a Perl float is an IEEE double. Text is strict UTF-8 both ways: strings with the UTF-8 flag are written as text and must be valid Unicode scalar values (no surrogates, nothing above U+10FFFF); other strings are binary. The decoder checks every length against the bytes left before it allocates anything, rejects overlong varints, duplicate hash keys, trailing bytes and dangling offsets, and croaks with `Steriol: ` and the byte offset of the problem. Nothing is dropped silently: a value Steriol cannot write is an error, not a gap.
 
+A document's body may be compressed with Snappy, zlib or Zstandard, with Sereal's options (`compress`, `compress_threshold`, `compress_level`), through the system's libraries; see ["COMPRESSION" in Steriol::Encoder](https://metacpan.org/pod/Steriol::Encoder#compression).
+
 The format is specified in [Steriol::Spec](https://metacpan.org/pod/Steriol::Spec). [Steriol::Encoder](https://metacpan.org/pod/Steriol::Encoder) and [Steriol::Decoder](https://metacpan.org/pod/Steriol::Decoder) use the XS backend when it was built, else the pure-Perl reference implementation; both give the same results.
 
 # COMPATIBILITY
@@ -49,7 +51,7 @@ What changed, and what is not there yet but comes soon (its "Not yet, coming soo
 
 # SEREAL DOCUMENTS
 
-Steriol also writes and reads Sereal documents, as an independent conforming implementation of the Sereal format, which the Sereal Specification and Format License allows (its sections 1 and 4). With `format => 'sereal'` (or ["encode\_sereal"](#encode-sereal)) the encoder writes Sereal protocol 7, byte for byte what Sereal::Encoder 7.012 writes with the same options: Sereal's magic, no page byte, a Math::BigInt as an object, a regexp as an object of class Regexp, FREEZE called with `"Sereal"`, and Sereal's choice between the string and the number of a scalar that has both. The decoders read raw Sereal documents of protocols 1 to 7 and return what Sereal::Decoder returns. Compressed and checksummed Sereal documents are not supported yet: under `format => 'sereal'` the compression options are refused, and such a document is an error naming its method. A Sereal document carries Perl data only: the rud1 page and third-party pages are Steriol's.
+Steriol also writes and reads Sereal documents, as an independent conforming implementation of the Sereal format, which the Sereal Specification and Format License allows (its sections 1 and 4). With `format => 'sereal'` (or ["encode\_sereal"](#encode-sereal)) the encoder writes Sereal protocol 7, byte for byte what Sereal::Encoder 7.012 writes with the same options: Sereal's magic, no page byte, a Math::BigInt as an object, a regexp as an object of class Regexp, FREEZE called with `"Sereal"`, and Sereal's choice between the string and the number of a scalar that has both. The decoders read Sereal documents of protocols 1 to 7 and return what Sereal::Decoder returns. Sereal's compression (Snappy, zlib, Zstandard) works both ways, with Sereal's options and framing, through the system's libraries (see ["COMPRESSION" in Steriol::Encoder](https://metacpan.org/pod/Steriol::Encoder#compression)). Keyed checksums are not supported yet: such a document is an error naming its type. A Sereal document carries Perl data only: the rud1 page and third-party pages are Steriol's.
 
 # FUNCTIONS
 
@@ -128,9 +130,13 @@ With `plugin => 'rud1'` the encoder writes rud1 values. rud1 is value-semantic, 
 
 Steriol stands on the shoulders of [Sereal](https://metacpan.org/pod/Sereal), the binary serialization format created at Booking.com by Yves Orton and Steffen Mueller, with contributions from many Sereal contributors. Its tag layout, the varint and zigzag encodings, the track flag with REFP, ALIAS and COPY, the header with its user-metadata suffix, and the encoder and decoder option names all come from Sereal's specification (protocol 7.00), used under its licence. Thanks to Yves, Steffen and everyone who built Sereal.
 
-Steriol keeps Sereal's design for Perl data and adds: pages, so a document is written for one plugin (Perl, rud1 or a registered third party); integers of any size; strict UTF-8 in both directions; and the rud1 page's rationals, exact numbers, typed values, states and packed arrays. It drops compression for now. A Steriol document is not a Sereal document: Steriol has its own name and its own magic, `=\xF3tl` (for Sereal's own documents see ["SEREAL DOCUMENTS"](#sereal-documents)).
+Steriol keeps Sereal's design for Perl data and adds: pages, so a document is written for one plugin (Perl, rud1 or a registered third party); integers of any size; strict UTF-8 in both directions; and the rud1 page's rationals, exact numbers, typed values, states and packed arrays. A Steriol document is not a Sereal document: Steriol has its own name and its own magic, `=\xF3tl` (for Sereal's own documents see ["SEREAL DOCUMENTS"](#sereal-documents)).
 
 Steriol is an independent project. It is not Sereal, and it is not maintained or endorsed by the Sereal project or its authors. Bugs in Steriol are Steriol's. [Steriol::Spec](https://metacpan.org/pod/Steriol::Spec) lists every difference from Sereal 7.00.
+
+# HOW IT WAS MADE
+
+Steriol was written with AI tools: Claude (Anthropic), working through Claude Code as the coding agent, wrote most of the code, the tests and the documentation. The author designed it, directed the work and reviewed the results.
 
 # RUD1
 

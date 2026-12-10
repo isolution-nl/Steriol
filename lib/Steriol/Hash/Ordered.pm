@@ -4,7 +4,7 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 
 # The object: { k => [keys in order], i => {key => index}, v => {key => value} }.
 

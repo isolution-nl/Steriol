@@ -9,7 +9,7 @@ my @modules = qw(
     Steriol::Dump
 );
 use_ok($_) for @modules;
-is($_->VERSION, '0.001', "$_ version") for @modules;
+is($_->VERSION, '0.003', "$_ version") for @modules;
 
 # Every module declares the same version, on a line of its own (as PAUSE reads it).
 use File::Find ();

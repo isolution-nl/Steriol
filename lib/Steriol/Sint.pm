@@ -6,7 +6,7 @@ use warnings;
 use Carp ();
 use Scalar::Util ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 
 use overload
     '""'     => sub ($self, @) { '' . $$self },

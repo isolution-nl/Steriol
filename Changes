@@ -3,7 +3,43 @@ Revision history for Steriol
 Newest first. Compatibility: every later Steriol decoder reads every
 earlier protocol version, so upgrade the readers before the writers.
 
-0.001  Unreleased
+0.003  Unreleased
+    - A trial release (an odd version is one): make dist writes
+      Steriol-0.003-TRIAL.tar.gz, META says release_status 'testing'.
+    - Document compression, Snappy, zlib and Zstandard, with Sereal's
+      options (compress, compress_threshold, compress_level, snappy,
+      snappy_incr, snappy_threshold), in Steriol documents and Sereal
+      ones. Steriol protocol 1 now defines document types 2, 3 and 4
+      with Sereal's framing, its varints in shortest form
+      (Steriol::Spec, COMPRESSION). Under format => 'sereal' the
+      document type, framing, padded length and choice of when to
+      compress are Sereal::Encoder's; the compressed bytes are the
+      system library's (byte for byte Sereal's for Zstandard).
+    - The decoders read compressed documents, Steriol's and Sereal's
+      (protocols 1 to 7); refuse_snappy, refuse_zlib, refuse_zstd and
+      max_uncompressed_size, as in Sereal. A stated length the
+      compressed bytes cannot hold is refused before decompressing.
+    - The XS backend uses the system's zstd, zlib and Snappy libraries
+      found at build time (pkg-config, then the usual prefixes); none
+      is bundled. The pure-Perl backend uses Compress::Zstd,
+      Compress::Zlib and Compress::Snappy when installed. A method that
+      is missing is an error naming it; its tests are skipped.
+    - steriol_dump shows a compressed document's framing and its body
+      decompressed.
+    - The documentation says how Steriol was made: with AI tools
+      (Claude, through Claude Code), designed, directed and reviewed by
+      the author (Steriol, HOW IT WAS MADE).
+
+    [Not yet, coming soon]
+    - Keyed checksums, for Sereal documents and in Steriol's own.
+    - 0.004: writing Perl-page Steriol and Sereal documents from rud1.
+      0.004 will bring more conversions between rud1 and Perl types,
+      though probably not all of them yet.
+    - Span dictionaries and the UTF-8 external stream form (designed, not
+      built).
+    - ithreads tested on a threaded perl.
+
+0.001  2026-12-10
     - First release.
     - Steriol protocol 1: the format, specified in Steriol::Spec, a
       modified and incompatible derivative of the Sereal 7.00
@@ -100,13 +136,3 @@ earlier protocol version, so upgrade the readers before the writers.
       as a black box: t/19-sereal.t pins documents as hex, and
       xt/sereal_compat.t compares every bench case and golden structure
       both ways, at every protocol version Sereal writes.
-
-    [Not yet, coming soon]
-    - Document compression (Snappy, zlib, Zstandard) and keyed checksums,
-      for Sereal documents and in Steriol's own.
-    - 0.004: writing Perl-page Steriol and Sereal documents from rud1.
-      0.004 will bring more conversions between rud1 and Perl types,
-      though probably not all of them yet.
-    - Span dictionaries and the UTF-8 external stream form (designed, not
-      built).
-    - ithreads tested on a threaded perl.

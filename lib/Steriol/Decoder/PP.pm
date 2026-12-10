@@ -19,15 +19,16 @@ use Steriol::State;
 use Steriol::Packed;
 use Steriol::Bytes;
 use Steriol::Sint;
+use Steriol::Compress ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(
     refuse_objects no_bless_objects max_recursion_depth max_num_hash_entries
     max_num_array_entries max_string_length ordered_hashes no_thaw_objects
     set_readonly set_readonly_scalars incremental max_uncompressed_size threads
-    validate_utf8
+    validate_utf8 refuse_snappy refuse_zlib refuse_zstd
 );
 
 sub new ($class, $opt = undef) {
@@ -51,18 +52,22 @@ sub looks_like_steriol ($self_or_class, $blob = undef) {
     $blob = $self_or_class unless ref $self_or_class || defined $blob;
     return '' unless defined $blob && length($blob) >= 8 && substr($blob, 0, 4) eq MAGIC;
     my $vt = ord(substr($blob, 4, 1));
-    return '' unless ($vt & 0x0f) == PROTOCOL_VERSION && ($vt >> 4) == 0;
+    my $t = $vt >> 4;
+    return '' unless ($vt & 0x0f) == PROTOCOL_VERSION && ($t == 0 || ($t >= 2 && $t <= 4));
     return PROTOCOL_VERSION;
 }
 
-# The Sereal protocol version (1 to 7) of a raw Sereal document; '' else.
+# The Sereal protocol version (1 to 7) of a raw or compressed Sereal
+# document; '' else.
 sub looks_like_sereal ($self_or_class, $blob = undef) {
     $blob = $self_or_class unless ref $self_or_class || defined $blob;
     return '' unless defined $blob && length($blob) >= 6;
     my $magic = substr($blob, 0, 4);
     my $vt = ord(substr($blob, 4, 1));
     my $v = $vt & 0x0f;
-    return '' unless $vt >> 4 == 0 && $v >= 1 && $v <= SEREAL_PROTOCOL_MAX
+    my $t = $vt >> 4;
+    return '' unless ($t == 0 || ($t == 1 && $v == 1) || $t == 2 || (($t == 3 || $t == 4) && $v >= $t))
+        && $v >= 1 && $v <= SEREAL_PROTOCOL_MAX
         && ($v >= 3 ? $magic eq SEREAL_MAGIC_V3 : $magic eq SEREAL_MAGIC_V1);
     return $v;
 }
@@ -181,10 +186,8 @@ sub _decode ($self, $blob, $want_body, $want_header, $off = 0, $stream = 0) {
     my $vt = $r->byte;
     my ($version, $type) = ($vt & 0x0f, $vt >> 4);
     $r->fail("unsupported Steriol protocol version $version", 4) unless $version == PROTOCOL_VERSION;
-    if ($type != 0) {
-        my $what = $type >= 2 && $type <= 4 ? ('compressed (' . (qw(x x Snappy zlib Zstandard))[$type] . ')')
-                 : $type >= 8 && $type <= 12 ? 'checksummed'
-                 : 'reserved';
+    if ($type != 0 && ($type < 2 || $type > 4)) {
+        my $what = $type >= 8 && $type <= 12 ? 'checksummed' : 'reserved';
         $r->fail("document type $type ($what) is not supported by this implementation", 4);
     }
     my $byte = $r->byte;
@@ -206,6 +209,12 @@ sub _decode ($self, $blob, $want_body, $want_header, $off = 0, $stream = 0) {
     }
     my $slen   = $r->count('header suffix size', $r->remaining);
     my $sstart = $r->pos;
+    if ($type) {
+        # compressed: the same document with its body decompressed
+        my ($raw, $end) = $self->_inflate($r, \$blob, $type, $sstart + $slen, $want_body, $stream, 0);
+        my ($data, $header) = $self->_decode($raw, $want_body, $want_header, 0, 0);
+        return ($data, $header, $want_body ? $end : 0);
+    }
     my $header;
     if ($slen) {
         my $bits = $r->byte;
@@ -233,16 +242,25 @@ sub _decode_sereal ($self, $r, $blobref, $want_body, $want_header, $stream) {
     my ($version, $type) = ($vt & 0x0f, $vt >> 4);
     $r->fail("unsupported Sereal protocol version $version", 4)
         unless $version >= 1 && $version <= SEREAL_PROTOCOL_MAX && ($version >= 3) == $v3;
-    if ($type != 0) {
-        my $base = $type & 7;
-        my $what = $type >= 8 && $base <= 4 ? 'a keyed checksum'
-                 : $base == 1 && $version == 1 ? 'compressed (Snappy)'
-                 : $base >= 2 && $base <= 4 ? ('compressed (' . (qw(x x Snappy zlib Zstandard))[$base] . ')')
-                 : 'reserved';
+    if ($type >= 1 && $type <= 4) {
+        # compressed, at the protocol versions Sereal gives each type
+        my $name = 'compressed (' . (qw(x Snappy Snappy zlib Zstandard))[$type] . ')';
+        $r->fail("Sereal document type 1 ($name) is only defined for protocol version 1", 4)
+            if $type == 1 && $version != 1;
+        $r->fail("Sereal document type $type ($name) needs protocol version $type or later", 4)
+            if $type >= 3 && $version < $type;
+    }
+    elsif ($type != 0) {
+        my $what = $type >= 8 && $type <= 12 ? 'a keyed checksum' : 'reserved';
         $r->fail("Sereal document type $type ($what) is not supported by this implementation", 4);
     }
     my $slen   = $r->count('header suffix size', $r->remaining);
     my $sstart = $r->pos;
+    if ($type) {
+        my ($raw, $end) = $self->_inflate($r, $blobref, $type, $sstart + $slen, $want_body, $stream, $version);
+        my ($data, $header) = $self->_decode($raw, $want_body, $want_header, 0, 0);
+        return ($data, $header, $want_body ? $end : 0);
+    }
     my $header;
     if ($slen && $version >= 2 && ($r->byte & 1) && $want_header) {
         ($header) = $self->_body($r, PAGE_PERL, $r->pos, $sstart + $slen, 0, $version);
@@ -251,6 +269,83 @@ sub _decode_sereal ($self, $r, $blobref, $want_body, $want_header, $stream) {
     return (undef, $header, 0) unless $want_body;
     my ($data, $stop) = $self->_body($r, PAGE_PERL, $r->pos, length $$blobref, $stream, $version);
     return ($data, $header, $stop);
+}
+
+# A compressed document (type 1 to 4), its header ending at $send: checks
+# the framing and decompresses the body. Returns the same document with
+# its body raw (type 0) and where the compressed document ends; without
+# $want_body only the header, unchecked beyond it. $sereal: a Sereal
+# document's protocol version, whose framing varints may be padded.
+sub _inflate ($self, $r, $blobref, $type, $send, $want_body, $stream, $sereal) {
+    my $head = substr($$blobref, 0, $send);
+    substr($head, 4, 1) = chr(ord(substr($head, 4, 1)) & 0x0f);
+    return ($head, 0) unless $want_body;
+    my $method = $type == 1 ? Steriol::Compress::SNAPPY() : $type;
+    my $name   = $Steriol::Compress::NAME{$method};
+    my $refuse = 'refuse_' . $Steriol::Compress::LIB{$method};
+    $r->fail("the document is compressed with $name, which this decoder refuses ($refuse)", 4)
+        if $self->{$refuse};
+    if (my $why = Steriol::Compress::unavailable($method)) {
+        $r->fail($why =~ s/ compression / decompression /r, 4);
+    }
+    $r->{p} = $send;
+    my $varint = $sereal ? \&_padded_varint : sub ($r) { $r->varint };
+    my ($size, $size_at);
+    if ($method == Steriol::Compress::ZLIB()) {
+        $size_at = $r->pos;
+        $size    = $varint->($r);
+        $r->fail('uncompressed length above 64 bits', $size_at) if ref $size;
+    }
+    my $clen;
+    if ($type == 1) { $clen = $r->remaining }    # Sereal 1: to the end of the document
+    else {
+        my $at = $r->pos;
+        $clen = $varint->($r);
+        my $left = $r->remaining;
+        $r->fail("compressed length $clen does not fit in the $left byte" . ($left == 1 ? '' : 's') . ' left', $at)
+            if ref $clen || $clen > $left;
+    }
+    my $bat = $r->pos;
+    my $end = $bat + $clen;
+    $r->fail('bytes after the compressed body', $end) unless $stream || $end == length $$blobref;
+    my $blob = substr($$blobref, $bat, $clen);
+    unless (defined $size) {
+        ($size, my $why) = Steriol::Compress::content_size($method, $blob);
+        $r->fail("the $name frame does not state its content size", $bat) if !defined $size && $why eq 'nosize';
+        $r->fail("the $name-compressed body is corrupt", $bat) unless defined $size;
+        $size_at = $bat;
+    }
+    my $max = $self->{max_uncompressed_size};
+    $r->fail("the uncompressed body of $size bytes is larger than max_uncompressed_size $max", $size_at)
+        if $max && $size > $max;
+    $r->fail("the $name-compressed body of $clen bytes cannot hold its stated length of $size bytes", $size_at)
+        if $size > Steriol::Compress::most($method, $clen);
+    my ($body, $why) = Steriol::Compress::decompress($method, $blob, $size);
+    unless (defined $body) {
+        $r->fail("bytes after the end of the $name-compressed stream", $bat) if $why eq 'trailing';
+        $r->fail("the $name-compressed body does not have its stated length of $size bytes", $bat)
+            if $why eq 'length';
+        $r->fail("the $name-compressed body is corrupt", $bat);
+    }
+    return ($head . $body, $end);
+}
+
+# A varint of Sereal's framing, where the encoder may pad it (Sereal's
+# specification, "Encoding the Length of Compressed Documents"): any length
+# up to 10 bytes, a value up to 2**64 - 1.
+sub _padded_varint ($r) {
+    my $start = $r->pos;
+    my ($v, $shift) = (0, 0);
+    while (1) {
+        $r->fail('truncated varint', $start) if $r->{p} >= $r->{end};
+        $r->fail("a varint above 64 bits (Sereal's limit)", $start) if $shift > 63;
+        my $b = ord substr(${ $r->{b} }, $r->{p}++, 1);
+        $r->fail("a varint above 64 bits (Sereal's limit)", $start) if $shift == 63 && ($b & 0x7e);
+        $v |= ($b & 0x7f) << $shift;
+        $shift += 7;
+        last unless $b & 0x80;
+    }
+    return $v;
 }
 
 # Decodes one body, from $start to $end, and checks that it fills them

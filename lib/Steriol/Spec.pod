@@ -64,6 +64,10 @@ The key words "must", "must not", "should" and "may" are used as in RFC
 
     <MAGIC> <VERSION-TYPE> <PAGE> <HEADER-SUFFIX-SIZE> [<OPT-SUFFIX> [<HEADER-BODY>]] <BODY>
 
+or, compressed (document types 2 to 4):
+
+    <MAGIC> <VERSION-TYPE> <PAGE> <HEADER-SUFFIX-SIZE> [<OPT-SUFFIX> [<HEADER-BODY>]] <COMPRESSED-BODY>
+
 =over 4
 
 =item MAGIC
@@ -80,17 +84,16 @@ The high nibble is the document type:
 
     0       raw: the body follows as is
     1       invalid
-    2       reserved for Snappy compression
-    3       reserved for zlib compression
-    4       reserved for Zstandard compression
+    2       Snappy compression
+    3       zlib compression
+    4       Zstandard compression
     5..7    reserved
     8..12   reserved for checksummed forms
     13..15  reserved
 
-Only type 0 is defined in protocol 1. The reserved values keep Sereal's
-numbering so that compression can come later without renumbering; a
-decoder must reject a type it does not implement, with an error that
-names the type.
+Types 0, 2, 3 and 4 are defined in protocol 1, with Sereal's numbers; see
+L</"COMPRESSION">. A decoder must reject a type it does not implement,
+or was built without, with an error that names the type or the method.
 
 =item PAGE
 
@@ -127,6 +130,37 @@ trailing bytes are an error. On the Perl page the root may be preceded by
 declarations (see L</"EXTEND">).
 
 =back
+
+=head2 COMPRESSION
+
+In a document of type 2, 3 or 4 the body is compressed; the header,
+header suffix included, never is. The compressed body is:
+
+    type 2 (Snappy)     <COMPRESSED-LENGTH> <SNAPPY-BLOCK>
+    type 3 (zlib)       <UNCOMPRESSED-LENGTH> <COMPRESSED-LENGTH> <ZLIB-STREAM>
+    type 4 (Zstandard)  <COMPRESSED-LENGTH> <ZSTD-FRAME>
+
+as in Sereal from its protocol 3 (types 2 and 3) and 4 (type 4).
+COMPRESSED-LENGTH is a varint, the number of bytes of the block, stream
+or frame that follows, which must end the document exactly.
+UNCOMPRESSED-LENGTH, for zlib, is a varint, the length of the body before
+compression. Unlike Sereal's, these varints must be in their shortest
+form, like every varint of a Steriol document.
+
+The SNAPPY-BLOCK is one block of the Snappy raw format (not its framing
+format); it states its uncompressed length itself. The ZLIB-STREAM is a
+zlib stream (RFC 1950), which must end at the end of the document and
+give exactly UNCOMPRESSED-LENGTH bytes. The ZSTD-FRAME is one Zstandard
+frame (RFC 8878) that must state its content size and end at the end of
+the document.
+
+Once decompressed, the body is read as the body of a raw document: its
+offsets count from 1 at the first byte of the decompressed body, and it
+must fill it exactly. A decoder should let its user set the most bytes it
+will decompress, and should reject a stated length that the compressed
+bytes cannot hold before it decompresses anything. An encoder should
+write a compressed document only when the compressed body is shorter than
+the raw one.
 
 =head2 Offsets
 
@@ -637,10 +671,15 @@ Format License 1.0 (sections 1 and 4). Such a document has Sereal's magic,
 no PAGE byte, and the meaning the authoritative Sereal specification gives
 it; nothing in this document changes it. The encoder writes protocol 7,
 byte for byte as Sereal::Encoder 7.012 does with the same options; the
-decoders read the raw documents of protocols 1 to 7 as Sereal::Decoder
-7.012 does. The compressed and checksummed document types are a documented
-subset left out for now: a decoder refuses them with an error that names
-the method. A Steriol decoder never reads a Sereal document as a Steriol
+decoders read the documents of protocols 1 to 7 as Sereal::Decoder
+7.012 does, compressed ones included (Snappy, zlib and Zstandard, each
+when it is built). A compressed document has Sereal's framing, padded
+compressed-length varints included, and Sereal::Encoder's choice of when
+to compress; its compressed bytes are the compression library's, which
+match Sereal::Encoder's own only where both use the same library (see
+the encoder's documentation). The checksummed document types are a
+documented subset left out for now: a decoder refuses them with an error
+that names the type. A Steriol decoder never reads a Sereal document as a Steriol
 one, nor the other way round: the magic decides.
 
 =head1 DIFFERENCES FROM SEREAL 7.00
@@ -709,8 +748,11 @@ C<"Sereal">.
 
 =item 11.
 
-Only the raw document type is defined; the compressed and checksummed
-types keep their values but are reserved.
+The raw and the compressed document types (0, 2, 3 and 4) are defined in
+protocol 1, with Sereal's numbers and framing but varints in their
+shortest form and the document ending with the compressed body; type 1
+(Sereal 1's Snappy) is invalid; the checksummed types keep their values
+but are reserved.
 
 =item 12.
 

@@ -2,6 +2,7 @@ Changes
 INSTALL
 lib/Steriol.pm
 lib/Steriol/Bytes.pm
+lib/Steriol/Compress.pm
 lib/Steriol/Decoder.pm
 lib/Steriol/Decoder/PP.pm
 lib/Steriol/Decoder/XS.pm
@@ -32,6 +33,7 @@ MANIFEST.SKIP
 README.md
 script/steriol_dump
 SECURITY.md
+src/steriol_codec.h
 src/steriol_core.h
 t/00-load.t
 t/01-golden.t
@@ -53,6 +55,7 @@ t/16-robust.t
 t/17-tracked.t
 t/18-depth.t
 t/19-sereal.t
+t/20-compress.t
 t/800_threads.t
 t/data/perl_alias.hex
 t/data/perl_array_16.hex

@@ -172,6 +172,84 @@ for my $c (@cases) {
     }
 }
 
+# --- compression ----------------------------------------------------------------
+
+# Per method and level, on every case big enough to compress: the same
+# document type, header, framing and varint widths as Sereal::Encoder's,
+# each read by the other's decoder; for Zstandard the same bytes (Sereal's
+# zstd and the system's libzstd write the same frames). Snappy and zlib
+# bytes differ: Sereal bundles csnappy and miniz, Steriol uses the system's
+# libraries.
+require Steriol::Compress;
+sub frame ($doc) {    # (type, header length, [ framing varint widths ], blob)
+    my $type = ord(substr $doc, 4, 1) >> 4;
+    my $p = 5;
+    my ($slen, $w) = pvarint($doc, $p);
+    $p += $w + $slen;
+    my $head = $p;
+    my @w;
+    for (1 .. ($type == 3 ? 2 : $type ? 1 : 0)) {
+        my (undef, $n) = pvarint($doc, $p);
+        push @w, $n;
+        $p += $n;
+    }
+    return ($type, $head, \@w, substr($doc, $p));
+}
+sub pvarint ($s, $at) {
+    my ($v, $sh, $p) = (0, 0, $at);
+    while (1) { my $b = ord substr($s, $p++, 1); $v |= ($b & 0x7f) << $sh; $sh += 7; last unless $b & 0x80 }
+    return ($v, $p - $at);
+}
+my %zname = (1 => 'snappy', 2 => 'zlib', 3 => 'zstd');
+my $nz = 0;
+for my $m (1, 2, 3) {
+    my $method = $m + 1;
+    if (my $why = Steriol::Compress::unavailable($method)) { diag("$zname{$m}: skipped: $why"); next }
+    for my $level ($m == 1 ? (undef) : $m == 2 ? (undef, 1, 6, 9) : (undef, 1, 3, 9, 19, 22)) {
+        my %zo = (compress => $m, compress_threshold => 64, defined $level ? (compress_level => $level) : ());
+        my $lv = "$zname{$m} level " . ($level // 'default');
+        for my $c (@cases) {
+            my ($name, $data, $opt, @h) = @$c;
+            my $want = Sereal::Encoder->new({ %$opt, %zo })->encode($data, @h);
+            my ($wt, $wh, $ww, $wb) = frame($want);
+            next unless $wt;    # raw: too small, or not smaller
+            for my $e (@enc) {
+                my ($b, $class) = @$e;
+                my $got = $class->new({ %$opt, %zo, format => 'sereal' })->encode($data, @h);
+                my ($gt, $gh, $gw, $gb) = frame($got);
+                $nz++;
+                is("$gt " . unpack('H*', substr($got, 0, $gh)) . " @$gw", "$wt " . unpack('H*', substr($want, 0, $wh)) . " @$ww",
+                    "write $b $lv: type, header and framing: $name");
+                is(unpack('H*', $got), unpack('H*', $want), "write $b $lv: the same bytes: $name") if $m == 3;
+                next if $name =~ /freeze|undef unknown|no bless|weak|dualvars/;
+                is(show(Sereal::Decoder->new->decode($got)), show(Sereal::Decoder->new->decode($want)),
+                    "Sereal::Decoder reads $b $lv: $name");
+            }
+            for my $d (@dec) {
+                next if $name eq 'no bless';
+                my ($b, $class) = @$d;
+                my ($got, $hdr) = eval { $class->new->decode_with_header($want) };
+                is($@ ? "ERROR $@" : show($got), show(Sereal::Decoder->new->decode($want)), "read $b $lv: $name");
+            }
+        }
+    }
+}
+cmp_ok($nz, '>', 50, "compressed documents compared: $nz");
+# Sereal's own compressed documents of every protocol that has them
+for my $pv (1 .. 7) {
+    for my $m (1, 2, 3) {
+        next if Steriol::Compress::unavailable($m + 1);
+        my %zo = $pv == 1 ? (snappy => 1, snappy_threshold => 0) : (compress => $m, compress_threshold => 0);
+        next if $pv == 1 && $m != 1;
+        my $data = { list => [ (1 .. 200) ], text => 'abc' x 100 };
+        my $doc = eval { Sereal::Encoder->new({ %zo, protocol_version => $pv })->encode($data) } // next;
+        next unless ord(substr $doc, 4, 1) >> 4;
+        for my $d (@dec) {
+            is_deeply($d->[1]->new->decode($doc), $data, "read $d->[0] v$pv $zname{$m}");
+        }
+    }
+}
+
 # the decoder options both have, on the newest protocol
 for my $dopt ({ no_bless_objects => 1 }, { validate_utf8 => 1 }, { set_readonly => 1 }) {
     my $doc  = Sereal::Encoder->new->encode([ Obj->new(1), $dopt->{no_bless_objects} ? () : qr/x/, "\x{263a}", { k => [1] } ]);

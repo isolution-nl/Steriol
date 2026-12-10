@@ -29,7 +29,6 @@ $dir = abs_path($dir);
 # Reasons, grouped; then each skipped file with its group.
 my %WHY = (
     bytes    => "checks Sereal's exact bytes or Sereal documents",
-    compress => 'compression (Snappy, Zlib, Zstd): not in this release',
     checksum => 'checksums: not in this release',
     protocol => 'Sereal protocol versions and float wire options: Sereal-only',
     xs       => "Sereal's C internals (ptable, custom ops, buffer growth, flags)",
@@ -62,17 +61,14 @@ my %SKIP = map { my ($g, @f) = @$_; map { $_ => $g } @f } (
         953_regr_empty_utf8_validate 953_regr_varint_inlining 955_regr_array_leaf_fastpath 956_regr_lazy_ptable
         957_regr_hash_fastpath 958_regr_copy_string_cow 964_regr_object_classname_track_flag
         965_regr_class_slots)) ],
-    [ compress => map("Encoder/t/$_.t", qw(900_regr_compress_bounds 905_regr_protect_packet)),
-      map("Decoder/t/$_.t", qw(150_dec_exception 155_zipbomb 938_regr_huge_decompressed_size
-        947_default_max_uncompressed_size 952_regr_zlib_invalid_huffman 954_regr_zstd_ctx_reuse
-        959_regr_snappy_truncated_copy)) ],
-    [ checksum => map("Encoder/t/$_.t", qw(095_checksum_policy 097_checksum_versions 145_refuse_regexp)),
+    [ checksum => map("Encoder/t/$_.t", qw(095_checksum_policy 097_checksum_versions 145_refuse_regexp
+        905_regr_protect_packet)),
       map("Decoder/t/$_.t", qw(095_checksum_policy 097_checksum_versions 915_checksum_boundaries
         930_checksum_policy_env 931_checksum_inspection)) ],
     [ protocol => map("Encoder/t/$_.t", qw(015_protocol_v6 107_float_byteorder 132_callback_hash_mutation
         133_callback_array_mutation 136_retention_scan 137_callback_fetch_once 138_callback_same_size_mutation
         139_callback_encoder_lifetime 140_sorted_callback_cursor 142_cached_integer_values
-        143_freeze_cache_ownership 144_callback_reuse_stress 171_weakref_rewrites)),
+        143_freeze_cache_ownership 144_callback_reuse_stress 171_weakref_rewrites 900_regr_compress_bounds)),
       'Decoder/t/107_float_byteorder.t' ],
     [ xs => map("Encoder/t/$_.t", qw(003_ptable 190_customop 901_forged_handle 901_regr_savestack_scope
         904_regr_buffer_growth)), 'Decoder/t/001_load.t', 'Decoder/t/948_regr_forged_handle.t' ],
@@ -82,7 +78,9 @@ my %SKIP = map { my ($g, @f) = @$_; map { $_ => $g } @f } (
         940_regr_constructor_cleanup)) ],
     [ alias => map("Decoder/t/$_.t", qw(070_alias_options 071_alias_reserealize 943_regr_bless_alias_cache)) ],
     [ freeze => 'Encoder/t/130_freezethaw.t' ],
-    [ messages => 'Decoder/t/902_bad_input.t', 'Decoder/t/945_regr_limit_options.t' ],
+    [ messages => map("Decoder/t/$_.t", qw(150_dec_exception 155_zipbomb 902_bad_input
+        938_regr_huge_decompressed_size 945_regr_limit_options 947_default_max_uncompressed_size
+        952_regr_zlib_invalid_huffman 959_regr_snappy_truncated_copy)) ],
 );
 $SKIP{'Encoder/t/045_each_iterator.t'} = 'iterator' if $ENV{STERIOL_PP};
 
@@ -117,11 +115,14 @@ use Carp ();
 use Steriol::Encoder;
 use Sereal::Encoder::Constants ();
 our \$VERSION = '$version';
-our \@EXPORT_OK = qw(encode_sereal encode_sereal_with_header_data sereal_encode_with_object);
+use constant { SRL_UNCOMPRESSED => 0, SRL_SNAPPY => 1, SRL_ZLIB => 2, SRL_ZSTD => 3 };
+our \@EXPORT_OK = qw(encode_sereal encode_sereal_with_header_data sereal_encode_with_object
+    SRL_UNCOMPRESSED SRL_SNAPPY SRL_ZLIB SRL_ZSTD);
 our %EXPORT_TAGS = (all => \\\@EXPORT_OK);
 my %PASS = map { \$_ => 1 } qw(croak_on_bless refuse_objects no_bless_objects freeze_callbacks
     max_recursion_depth canonical no_shared_hashkeys sort_keys canonical_refs dedupe_strings
-    aliased_dedupe_strings undef_unknown stringify_unknown warn_unknown);
+    aliased_dedupe_strings undef_unknown stringify_unknown warn_unknown
+    compress compress_threshold compress_level snappy snappy_incr snappy_threshold);
 sub new (\$class, \$opt = undef) {
     my %o;
     for my \$k (sort keys %{ \$opt // {} }) {
@@ -154,7 +155,7 @@ our \@EXPORT_OK = qw(decode_sereal looks_like_sereal decode_sereal_with_header_d
 our %EXPORT_TAGS = (all => \\\@EXPORT_OK);
 my %PASS = map { \$_ => 1 } qw(refuse_objects no_bless_objects no_thaw_objects max_recursion_depth validate_utf8
     max_num_hash_entries max_num_array_entries max_string_length max_uncompressed_size
-    incremental set_readonly set_readonly_scalars);
+    incremental set_readonly set_readonly_scalars refuse_snappy refuse_zlib refuse_zstd);
 sub new (\$class, \$opt = undef) {
     my %o;
     for my \$k (sort keys %{ \$opt // {} }) {

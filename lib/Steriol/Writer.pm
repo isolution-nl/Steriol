@@ -6,7 +6,7 @@ use warnings;
 use Carp ();
 use Steriol::Registry ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 sub new ($class) { bless { buf => '', page_bits => 0 }, $class }

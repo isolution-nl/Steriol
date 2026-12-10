@@ -7,7 +7,7 @@ use Exporter 'import';
 use Steriol::Encoder;
 use Steriol::Decoder;
 
-our $VERSION   = '0.001';
+our $VERSION   = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 our @EXPORT_OK = qw(encode_steriol decode_steriol looks_like_steriol encode_sereal looks_like_sereal);
 our %EXPORT_TAGS = (all => \@EXPORT_OK);
@@ -96,6 +96,10 @@ duplicate hash keys, trailing bytes and dangling offsets, and croaks with
 C<Steriol: > and the byte offset of the problem. Nothing is dropped
 silently: a value Steriol cannot write is an error, not a gap.
 
+A document's body may be compressed with Snappy, zlib or Zstandard, with
+Sereal's options (C<compress>, C<compress_threshold>, C<compress_level>),
+through the system's libraries; see L<Steriol::Encoder/"COMPRESSION">.
+
 The format is specified in L<Steriol::Spec>. L<Steriol::Encoder> and
 L<Steriol::Decoder> use the XS backend when it was built, else the
 pure-Perl reference implementation; both give the same results.
@@ -119,11 +123,12 @@ protocol 7, byte for byte what Sereal::Encoder 7.012 writes with the same
 options: Sereal's magic, no page byte, a Math::BigInt as an object, a
 regexp as an object of class Regexp, FREEZE called with C<"Sereal">, and
 Sereal's choice between the string and the number of a scalar that has
-both. The decoders read raw Sereal documents of protocols 1 to 7 and
-return what Sereal::Decoder returns. Compressed and checksummed Sereal
-documents are not supported yet: under C<< format => 'sereal' >> the
-compression options are refused, and such a document is an error naming
-its method. A Sereal document carries Perl data only: the rud1 page and
+both. The decoders read Sereal documents of protocols 1 to 7 and return
+what Sereal::Decoder returns. Sereal's compression (Snappy, zlib,
+Zstandard) works both ways, with Sereal's options and framing, through
+the system's libraries (see L<Steriol::Encoder/"COMPRESSION">). Keyed
+checksums are not supported yet: such a document is an error naming its
+type. A Sereal document carries Perl data only: the rud1 page and
 third-party pages are Steriol's.
 
 =head1 FUNCTIONS
@@ -236,16 +241,23 @@ its licence. Thanks to Yves, Steffen and everyone who built Sereal.
 
 Steriol keeps Sereal's design for Perl data and adds: pages, so a
 document is written for one plugin (Perl, rud1 or a registered third
-party); integers of any size; strict UTF-8 in both
-directions; and the rud1 page's rationals, exact numbers, typed values, states and
-packed arrays. It drops compression for now. A Steriol document is not a
-Sereal document: Steriol has its own name and its own magic, C<=\xF3tl>
-(for Sereal's own documents see L</"SEREAL DOCUMENTS">).
+party); integers of any size; strict UTF-8 in both directions; and the rud1
+page's rationals, exact numbers, typed values, states and packed arrays.
+A Steriol document is not a Sereal document: Steriol has its own name
+and its own magic, C<=\xF3tl> (for Sereal's own documents see
+L</"SEREAL DOCUMENTS">).
 
 Steriol is an independent project. It is not Sereal, and it is not
 maintained or endorsed by the Sereal project or its authors. Bugs in
 Steriol are Steriol's. L<Steriol::Spec> lists every difference from
 Sereal 7.00.
+
+=head1 HOW IT WAS MADE
+
+Steriol was written with AI tools: Claude (Anthropic), working through
+Claude Code as the coding agent, wrote most of the code, the tests and
+the documentation. The author designed it, directed the work and
+reviewed the results.
 
 =head1 RUD1
 

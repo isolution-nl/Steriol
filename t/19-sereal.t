@@ -52,14 +52,9 @@ for my $e (@enc) {
     like(unpack('H*', $class->new({ format => 'sereal' })->encode(Math::BigInt->new(5))),
         qr/\A3df3726c07002c6c4d6174683a3a426967496e74/, "$b: Math::BigInt is an object");
     is(unpack('H*', $class->new({ format => 'sereal' })->encode(2**64 * 4)), '3df3726c07002200008060', "$b: a float stays a float");
-    my $e1 = eval { $class->new({ format => 'sereal', compress => 3 }); 1 } ? '' : $@;
-    like($e1, qr/Sereal document compression is not built \(option 'compress'\)/, "$b: compress refused");
-    my $e2 = eval { $class->new({ format => 'sereal', snappy_incr => 1 }); 1 } ? '' : $@;
-    like($e2, qr/option 'snappy_incr'/, "$b: snappy_incr refused");
     ok(eval { $class->new({ format => 'sereal', compress => 0, compress_threshold => 10 }); 1 },
         "$b: compress => 0 is no compression");
-    my $e3 = eval { $class->new({ compress => 0 }); 1 } ? '' : $@;
-    like($e3, qr/unknown encoder option 'compress'/, "$b: compression options only under format => 'sereal'");
+    ok(eval { $class->new({ compress => 0 }); 1 }, "$b: compression options in Steriol documents too");
     my $e4 = eval { $class->new({ format => 'sereal', plugin => 'rud1' }); 1 } ? '' : $@;
     like($e4, qr/a Sereal document has only the Perl page/, "$b: no rud1 page in Sereal");
     my $e5 = eval { $class->new({ format => 'json' }); 1 } ? '' : $@;
@@ -126,11 +121,8 @@ for my $d (@dec) {
     my $u = $dec->decode(pack 'H*', '3df3726c0700413028aa00');
     is_deeply($u, [undef], "$b: a weak reference to nothing held is undef");
     # what is not built, and what is not Sereal
-    for ([ '3df3726c27' . '00', qr/Sereal document type 2 \(compressed \(Snappy\)\)/ ],
-         [ '3df3726c37' . '00', qr/Sereal document type 3 \(compressed \(zlib\)\)/ ],
-         [ '3df3726c47' . '00', qr/Sereal document type 4 \(compressed \(Zstandard\)\)/ ],
-         [ '3d73726c11' . '00', qr/Sereal document type 1 \(compressed \(Snappy\)\)/ ],
-         [ '3df3726c87' . '00', qr/Sereal document type 8 \(a keyed checksum\)/ ],
+    for ([ '3df3726c87' . '00', qr/Sereal document type 8 \(a keyed checksum\)/ ],
+         [ '3df3726c57' . '00', qr/Sereal document type 5 \(reserved\)/ ],
          [ '3df3726c08' . '0001', qr/unsupported Sereal protocol version 8/ ],
          [ '3df3726c02' . '0001', qr/unsupported Sereal protocol version 2/ ],
          [ '3d73726c03' . '0001', qr/unsupported Sereal protocol version 3/ ]) {
@@ -140,6 +132,6 @@ for my $d (@dec) {
     }
 }
 is(Steriol::Decoder::PP->looks_like_sereal(pack 'H*', $read{v1_mixed}), 1, 'looks_like_sereal: 1');
-is(Steriol::Decoder::PP->looks_like_sereal(pack 'H*', '3df3726c2700'), '', 'looks_like_sereal: raw only');
+is(Steriol::Decoder::PP->looks_like_sereal(pack 'H*', '3df3726c8700'), '', 'looks_like_sereal: not checksummed');
 
 done_testing;

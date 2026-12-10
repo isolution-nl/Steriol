@@ -7,7 +7,7 @@ use Carp ();
 use Scalar::Util qw(reftype);
 use Steriol::Registry ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my (%BY_OFFSET, %BY_NAME);

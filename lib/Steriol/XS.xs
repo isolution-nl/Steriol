@@ -27,6 +27,7 @@
 
 #include <float.h>
 #include "steriol_core.h"
+#include "steriol_codec.h"
 
 /* ------------------------------------------------------------------ */
 /* Tags                                                               */
@@ -197,8 +198,9 @@ typedef struct {
     int croak_on_bless, refuse_objects, no_bless, freeze_cb;
     int undef_unknown, stringify_unknown, threads;
     int sereal;     /* format => 'sereal': Sereal 7 documents */
+    int zmethod, zlevel;    /* document compression: its type (0 none) and level */
     IV  warn_unknown, maxd;
-    UV  chunk;
+    UV  chunk, zthreshold;
     STRLEN hint;    /* the size of the last document: the next one's first buffer */
 } enc_opt;
 
@@ -2196,6 +2198,73 @@ enc_init(pTHX_ enc_t *s, const enc_opt *o, SV *out)
     s->ob.len = SvCUR(out);
 }
 
+/* The varint of v in exactly w bytes (w at least its shortest length):
+ * the shortest form, then the high bit set on its last byte and 0x80
+ * bytes up to a final 0x00, as Sereal's specification describes. */
+static unsigned char *
+put_padded_varint(unsigned char *d, uint64_t v, int w)
+{
+    int k = stl_varint_len(v);
+    d = stl_varint_put(d, v);
+    if (k < w) {
+        d[-1] |= 0x80;
+        while (++k < w) *d++ = 0x80;
+        *d++ = 0;
+    }
+    return d;
+}
+
+/* The bytes Sereal::Encoder reserves for the compressed length of an
+ * n-byte body: the length of the varint of a bound on the compressed
+ * size (found by testing Sereal::Encoder 7.012 as a black box). */
+static int
+sereal_zwidth(int method, uint64_t n)
+{
+    uint64_t b;
+    if (method == STL_Z_SNAPPY) b = 43 + n + n / 6;
+    else if (method == STL_Z_ZLIB) {
+        uint64_t a = 128 + n * 110 / 100, c = 128 + n + (n / 31744 + 1) * 5;
+        b = 22 + (a > c ? a : c);
+    }
+    else b = 11 + n + (n >> 8) + (n < 131072 ? (131072 - n) >> 11 : 0);
+    return stl_varint_len(b);
+}
+
+/* The document in out, its body from base on, compressed: a new SV, or
+ * NULL when the compressed bytes are not shorter than the body (as in
+ * Sereal). The header gets the document type; the framing is Sereal's:
+ * the compressed length (zlib: the body's length first), in shortest
+ * form in a Steriol document, padded to Sereal's width in a Sereal one. */
+static SV *
+compress_doc(pTHX_ const enc_opt *o, SV *out, STRLEN base)
+{
+    const unsigned char *body = (const unsigned char *)SvPVX(out) + base;
+    STRLEN n = SvCUR(out) - base;
+    size_t bound = stl_z_bound(o->zmethod, n), m = 0;
+    int w = o->sereal ? sereal_zwidth(o->zmethod, n) : stl_varint_len(bound);
+    STRLEN head = base + (o->zmethod == STL_Z_ZLIB ? (STRLEN)stl_varint_len(n) : 0);
+    SV *z;
+    unsigned char *d, *blob;
+    if (w < stl_varint_len(bound)) w = stl_varint_len(bound);
+    z = sv_2mortal(newSV(head + (STRLEN)w + bound + 1));
+    SvPOK_only(z);
+    d = (unsigned char *)SvPVX(z);
+    blob = d + head + w;
+    if (stl_z_compress(o->zmethod, o->zlevel, body, n, blob, bound, &m) != STL_Z_OK)
+        croak("Steriol: %s compression failed", stl_z_name(o->zmethod));
+    if (m >= n) return NULL;
+    memcpy(d, SvPVX(out), base);
+    d[4] = (unsigned char)(d[4] | o->zmethod << 4);
+    d += base;
+    if (o->zmethod == STL_Z_ZLIB) d = stl_varint_put(d, n);
+    if (o->sereal) d = put_padded_varint(d, m, sereal_zwidth(o->zmethod, n));
+    else d = stl_varint_put(d, m);
+    if (d != blob) memmove(d, blob, m);
+    SvCUR_set(z, (STRLEN)(d - (unsigned char *)SvPVX(z)) + m);
+    *SvEND(z) = '\0';
+    return z;
+}
+
 /* The whole document. */
 static SV *
 encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
@@ -2247,6 +2316,10 @@ encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
     *SvEND(out) = '\0';
     /* one buffer for documents of a size; a much smaller one gives the rest back */
     ((enc_opt *)o)->hint = s->ob.len + s->ob.len / 8 + 16;
+    if (STL_UNLIKELY(o->zmethod) && s->ob.len - s->base >= o->zthreshold) {
+        SV *z = compress_doc(aTHX_ o, out, s->base);
+        if (z) { LEAVE; return z; }
+    }
     if (SvLEN(out) > 2 * s->ob.len + 4096) SvPV_shrink_to_cur(out);
     LEAVE;
     return out;
@@ -2261,7 +2334,9 @@ typedef struct {
     int refuse_objects, no_bless, no_thaw, ordered, ordered_set, set_readonly, set_readonly_scalars;
     int incremental, threads;
     int validate_utf8;
+    int refuse_z[5];    /* by document type: refuse_snappy, refuse_zlib, refuse_zstd */
     IV  maxd, max_hash, max_array, max_string;
+    UV  max_unc;        /* max_uncompressed_size, 0 for none */
 } dec_opt;
 
 /* what a tracked offset holds (field a; the SV in p, counted) */
@@ -3809,6 +3884,109 @@ dec_body(pTHX_ dec_t *s, const unsigned char *start, const unsigned char *end, i
 #define DEC_OK      0
 #define DEC_HANDOFF 1
 
+static int decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int want_body,
+                      int want_header, int stream, SV **data, SV **header, size_t *consumed);
+
+/* A varint of a document's compression framing: in shortest form in a
+ * Steriol document; in a Sereal one (sereal: its protocol version) it may
+ * be padded, as Sereal's specification describes. 1 when it is read. */
+static int
+frame_varint(const unsigned char **pp, const unsigned char *end, uint64_t *v, int sereal)
+{
+    const unsigned char *p = *pp;
+    uint64_t x = 0;
+    unsigned shift = 0;
+    if (!sereal) return stl_varint_get(pp, end, v) == STL_VI_OK;
+    for (;;) {
+        unsigned char b;
+        if (p >= end || shift > 63) return 0;
+        b = *p++;
+        if (shift == 63 && (b & 0x7e)) return 0;
+        x |= (uint64_t)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80)) break;
+    }
+    *v = x;
+    *pp = p;
+    return 1;
+}
+
+/* The most bytes that clen compressed bytes can give: past it the stated
+ * length is a lie (Snappy: a 3-byte copy gives at most 64 bytes; deflate
+ * at most 258 bytes per 2 bits; zstd: a 4-byte RLE block at most 128 KiB). */
+static uint64_t
+z_most(int method, uint64_t clen)
+{
+    uint64_t k = method == STL_Z_SNAPPY ? 22 : method == STL_Z_ZLIB ? 1032 : 32768;
+    if (clen > UINT64_MAX / k / 2) return UINT64_MAX;
+    return k * clen + 64;
+}
+
+static void
+z_free(pTHX_ void *p)
+{
+    PERL_UNUSED_CONTEXT;
+    free(p);
+}
+
+/* A compressed document (method: its type): its body decompressed into a
+ * buffer of its own after a copy of its header (type 0), which is then
+ * decoded as a raw document; the bytes consumed are the compressed
+ * document's. Anything wrong goes to the reference code, which says what:
+ * a header or framing it does not like, a refused or missing method, a
+ * length above max_uncompressed_size, bytes that do not decompress. */
+static int
+decode_inflated(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int sereal, int method,
+                int want_body, int want_header, int stream, SV **data, SV **header, size_t *consumed)
+{
+    const unsigned char *p = buf + (sereal ? 5 : 6), *end = buf + len, *blob;
+    uint64_t slen, size = 0, clen;
+    size_t head;
+    unsigned char *r;
+    int st;
+    if (!sereal && buf[5] != PAGE_PERL && buf[5] != PAGE_RUD1) return DEC_HANDOFF;
+    if (stl_varint_get(&p, end, &slen) != STL_VI_OK || slen > (uint64_t)(end - p)) return DEC_HANDOFF;
+    p += slen;
+    head = (size_t)(p - buf);
+    if (!want_body) {
+        r = (unsigned char *)malloc(head);
+        if (!r) stl_nomem();
+        ENTER;
+        SAVEDESTRUCTOR_X(z_free, r);
+        memcpy(r, buf, head);
+        r[4] &= 0x0f;
+        st = decode_doc(aTHX_ o, r, head, 0, want_header, 0, data, header, consumed);
+        LEAVE;
+        *consumed = 0;
+        return st;
+    }
+    if (o->refuse_z[method] || !stl_z_built(method)) return DEC_HANDOFF;
+    if (method == STL_Z_ZLIB && !frame_varint(&p, end, &size, sereal)) return DEC_HANDOFF;
+    if (!frame_varint(&p, end, &clen, sereal) || clen > (uint64_t)(end - p)) return DEC_HANDOFF;
+    blob = p;
+    p += clen;
+    if (!stream && p != end) return DEC_HANDOFF;
+    if (method != STL_Z_ZLIB && stl_z_content_size(method, blob, (size_t)clen, &size) != STL_Z_OK)
+        return DEC_HANDOFF;
+    if ((o->max_unc && size > o->max_unc) || size > z_most(method, clen)
+        || size > (uint64_t)(SSize_t_MAX / 2) - head)
+        return DEC_HANDOFF;
+    r = (unsigned char *)malloc(head + (size_t)size + 1);
+    if (!r) return DEC_HANDOFF;
+    ENTER;
+    SAVEDESTRUCTOR_X(z_free, r);
+    memcpy(r, buf, head);
+    r[4] &= 0x0f;
+    if (stl_z_decompress(method, blob, (size_t)clen, r + head, (size_t)size) != STL_Z_OK) {
+        LEAVE;
+        return DEC_HANDOFF;
+    }
+    st = decode_doc(aTHX_ o, r, head + (size_t)size, 1, want_header, 0, data, header, consumed);
+    LEAVE;
+    if (st == DEC_OK) *consumed = (size_t)(p - buf);
+    return st;
+}
+
 /* Decodes the document at buf[0 .. len): DEC_OK with *data, *header and
  * *consumed set, or DEC_HANDOFF when the reference code is to do it (its
  * page or a broken document head: decided before anything runs). */
@@ -3823,6 +4001,19 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
     *data = *header = NULL;
     *consumed = 0;
     if (len < 6) return DEC_HANDOFF;
+    if (STL_UNLIKELY(buf[4] & 0xf0)) {
+        /* compressed: Steriol 1 types 2 to 4; Sereal's types 2 to 4 at the
+         * protocol versions that have them (Sereal 1 goes to the reference code) */
+        int t = buf[4] >> 4, v = buf[4] & 0x0f;
+        if (t >= 2 && t <= 4) {
+            if (!memcmp(buf, "=\xF3tl", 4) && v == 1)
+                return decode_inflated(aTHX_ o, buf, len, 0, t, want_body, want_header, stream, data, header, consumed);
+            if ((!memcmp(buf, "=\xF3rl", 4) && v >= 3 && v <= 7 && (t == 2 || t <= v))
+                || (!memcmp(buf, "=srl", 4) && v == 2 && t == 2))
+                return decode_inflated(aTHX_ o, buf, len, v, t, want_body, want_header, stream, data, header, consumed);
+        }
+        return DEC_HANDOFF;
+    }
     if (!memcmp(buf, "=\xF3tl\x01", 5)) {
         page = buf[5];
         if (page != PAGE_PERL && page != PAGE_RUD1) return DEC_HANDOFF;
@@ -4000,6 +4191,9 @@ _enc_opts(SV *self)
     o.maxd = opt_iv(aTHX_ hv, "max_recursion_depth", 10000);
     o.chunk = (UV)opt_iv(aTHX_ hv, "chunk_size", 1048576);
     o.sereal = opt_true(aTHX_ hv, "sereal");
+    o.zmethod = (int)opt_iv(aTHX_ hv, "_zmethod", 0);
+    o.zlevel = (int)opt_iv(aTHX_ hv, "_zlevel", 0);
+    o.zthreshold = (UV)opt_iv(aTHX_ hv, "_zthreshold", 1024);
     svp = hv_fetchs(hv, "threads", 0);
     o.threads = resolve_threads(aTHX_ svp ? *svp : NULL);
     RETVAL = newSVpvn((const char *)&o, sizeof o);
@@ -4027,6 +4221,10 @@ _dec_opts(SV *self)
     o.set_readonly_scalars = opt_true(aTHX_ hv, "set_readonly_scalars");
     o.incremental = opt_true(aTHX_ hv, "incremental");
     o.validate_utf8 = opt_true(aTHX_ hv, "validate_utf8");
+    o.refuse_z[STL_Z_SNAPPY] = opt_true(aTHX_ hv, "refuse_snappy");
+    o.refuse_z[STL_Z_ZLIB] = opt_true(aTHX_ hv, "refuse_zlib");
+    o.refuse_z[STL_Z_ZSTD] = opt_true(aTHX_ hv, "refuse_zstd");
+    o.max_unc = (UV)opt_iv(aTHX_ hv, "max_uncompressed_size", 0);
     o.maxd = opt_iv(aTHX_ hv, "max_recursion_depth", 10000);
     o.max_hash = opt_iv(aTHX_ hv, "max_num_hash_entries", 0);
     o.max_array = opt_iv(aTHX_ hv, "max_num_array_entries", 0);
@@ -4056,6 +4254,62 @@ _reset_stats()
   {
     dMY_CXT;
     MY_CXT.enc_handoff = MY_CXT.enc_error = MY_CXT.dec_handoff = MY_CXT.dec_error = 0;
+  }
+
+int
+_z_built(int method)
+  CODE:
+    RETVAL = stl_z_built(method);
+  OUTPUT:
+    RETVAL
+
+SV *
+_z_compress(int method, int level, SV *bytes)
+  CODE:
+  {
+    STRLEN n;
+    const unsigned char *in = (const unsigned char *)SvPVbyte(bytes, n);
+    size_t bound = stl_z_bound(method, n), m = 0;
+    if (!stl_z_built(method)) croak("Steriol: %s compression is not built", stl_z_name(method));
+    RETVAL = newSV(bound + 1);
+    SvPOK_only(RETVAL);
+    if (stl_z_compress(method, level, in, n, (unsigned char *)SvPVX(RETVAL), bound, &m) != STL_Z_OK) {
+        SvREFCNT_dec(RETVAL);
+        croak("Steriol: %s compression failed", stl_z_name(method));
+    }
+    SvCUR_set(RETVAL, m);
+    *SvEND(RETVAL) = '\0';
+  }
+  OUTPUT:
+    RETVAL
+
+void
+_z_decompress(int method, SV *blob, UV size)
+  PPCODE:
+  {
+    STRLEN n;
+    const unsigned char *in = (const unsigned char *)SvPVbyte(blob, n);
+    const char *why = NULL;
+    SV *out;
+    int rc;
+    if (!stl_z_built(method)) croak("Steriol: %s compression is not built", stl_z_name(method));
+    if (size > z_most(method, n) || size > (UV)(SSize_t_MAX / 2)) why = "length";
+    else {
+        out = sv_2mortal(newSV((STRLEN)size + 1));
+        SvPOK_only(out);
+        rc = stl_z_decompress(method, in, n, (unsigned char *)SvPVX(out), (size_t)size);
+        if (rc == STL_Z_OK) {
+            SvCUR_set(out, (STRLEN)size);
+            *SvEND(out) = '\0';
+            XPUSHs(out);
+            XSRETURN(1);
+        }
+        why = rc == STL_Z_LENGTH ? "length" : rc == STL_Z_TRAILING ? "trailing" : "corrupt";
+    }
+    EXTEND(SP, 2);
+    PUSHs(&PL_sv_undef);
+    mPUSHp(why, strlen(why));
+    XSRETURN(2);
   }
 
 int

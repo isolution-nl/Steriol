@@ -7,7 +7,7 @@ use Exporter 'import';
 use Carp ();
 use Math::BigInt ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 
 use constant {
     MAGIC            => "=\xF3tl",

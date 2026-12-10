@@ -6,7 +6,7 @@ use warnings;
 use Steriol::Decoder::PP;
 use Steriol::XS;
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 our @ISA = ('Steriol::Decoder::PP');
 $Carp::Internal{ +__PACKAGE__ }++;
 

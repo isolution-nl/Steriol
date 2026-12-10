@@ -14,8 +14,10 @@ use Math::BigInt ();
 use Math::BigRat ();
 use Steriol::Registry qw(:all);
 use Steriol::Writer;
+use Steriol::Compress ();
+use List::Util ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(
@@ -25,8 +27,7 @@ my %OPTION = map { $_ => 1 } qw(
     threads chunk_size format
 );
 
-# Sereal's compression options: under format => 'sereal' compression is
-# refused (not built); the thresholds and the level change nothing then.
+# Sereal's compression options, on both formats.
 my %COMPRESS = map { $_ => 1 } qw(compress snappy snappy_incr compress_threshold compress_level snappy_threshold);
 
 # The immortals: a reference to one of them is written as such.
@@ -38,15 +39,12 @@ sub new ($class, $opt = undef) {
     $opt //= {};
     Carp::croak('Steriol: the options are a hash reference') unless ref $opt eq 'HASH';
     for my $k (sort keys %$opt) {
-        Carp::croak("Steriol: unknown encoder option '$k'") unless $OPTION{$k} || $COMPRESS{$k} && ($opt->{format} // '') eq 'sereal';
+        Carp::croak("Steriol: unknown encoder option '$k'") unless $OPTION{$k} || $COMPRESS{$k};
     }
     my %self = (max_recursion_depth => 10000, %$opt);
     my $format = delete($self{format}) // 'steriol';
     Carp::croak(q(Steriol: format is 'steriol' or 'sereal')) unless $format eq 'steriol' || $format eq 'sereal';
     if ($format eq 'sereal') {
-        my @on = grep { $self{$_} } qw(compress snappy snappy_incr);
-        Carp::croak("Steriol: Sereal document compression is not built (option '$on[0]')") if @on;
-        delete @self{ keys %COMPRESS };
         my $p = $self{plugin} // 'perl';
         Carp::croak("Steriol: a Sereal document has only the Perl page (plugin '$p')")
             unless $p eq 'perl' || $p eq '0';
@@ -77,8 +75,50 @@ sub new ($class, $opt = undef) {
     $self{chunk_size} //= 1048576;
     Carp::croak(q(Steriol: chunk_size is 0 or a whole number of at least 4))
         unless $self{chunk_size} =~ /\A(?:0|[4-9]|[1-9][0-9]+)\z/;
+    _compression(\%self);
     Steriol::Registry::check_threads(\%self);
     return bless \%self, $class;
+}
+
+# Document compression, by Sereal's options, into _zmethod (the document
+# type, 0 for none), _zlevel and _zthreshold. compress, when given (even
+# as undef), decides, and the Snappy options are ignored, as in Sereal;
+# else snappy or snappy_incr asks for Snappy, with snappy_threshold as
+# the threshold unless compress_threshold is given.
+sub _compression ($self) {
+    my %o = map { exists $self->{$_} ? ($_ => delete $self->{$_}) : () } keys %COMPRESS;
+    my $method = 0;
+    my $threshold = $o{compress_threshold};
+    for my $k (qw(compress_threshold snappy_threshold)) {
+        Carp::croak("Steriol: $k is a whole number") if defined $o{$k} && $o{$k} !~ /\A[0-9]+\z/;
+    }
+    if (exists $o{compress}) {
+        my $c = $o{compress} // 0;
+        Carp::croak('Steriol: compress is 0 (SRL_UNCOMPRESSED), 1 (SRL_SNAPPY), 2 (SRL_ZLIB) or 3 (SRL_ZSTD)')
+            unless $c =~ /\A[0-3]\z/;
+        $method = $Steriol::Compress::BY_OPTION{$c};
+    }
+    elsif ($o{snappy} || $o{snappy_incr}) {
+        $method = Steriol::Compress::SNAPPY();
+        $threshold //= $o{snappy_threshold};
+    }
+    $threshold //= 1024;
+    my $level = $o{compress_level};
+    if (defined $level && $level ne '0') {
+        Carp::croak('Steriol: compress_level is a whole number') unless $level =~ /\A[0-9]+\z/;
+        if (my $r = $Steriol::Compress::LEVEL{$method}) {
+            Carp::croak("Steriol: compress_level is $r->[1] to $r->[2] for $Steriol::Compress::NAME{$method}")
+                unless $level >= $r->[1] && $level <= $r->[2];
+        }
+    }
+    else { $level = undef }
+    if ($method) {
+        my $why = Steriol::Compress::unavailable($method);
+        Carp::croak("Steriol: $why") if $why;
+        $level //= $Steriol::Compress::LEVEL{$method} ? $Steriol::Compress::LEVEL{$method}[0] : 0;
+    }
+    @$self{qw(_zmethod _zlevel _zthreshold)} = ($method, 0 + ($level // 0), 0 + $threshold);
+    return;
 }
 
 sub page ($self) { $self->{page} }
@@ -106,9 +146,50 @@ sub encode {
     local $self->{_bits} = 0;
     my $suffix = defined $_[1] ? "\x01" . $self->_body($_[1], $hrc) : '';
     my $body   = $self->_body($_[0], $rc);
-    return SEREAL_MAGIC_V3 . chr(SEREAL_PROTOCOL_MAX) . varint(length $suffix) . $suffix . $body if $self->{sereal};
-    return MAGIC . chr(PROTOCOL_VERSION) . chr($self->{page} | $self->{_bits})
-        . varint(length $suffix) . $suffix . $body;
+    my ($type, $frame) = (0, '');
+    ($type, $frame, $body) = _compress_body($self->{_zmethod}, $self->{_zlevel}, $body, $self->{sereal})
+        if $self->{_zmethod} && length($body) >= $self->{_zthreshold};
+    return SEREAL_MAGIC_V3 . chr($type << 4 | SEREAL_PROTOCOL_MAX) . varint(length $suffix) . $suffix
+        . $frame . $body if $self->{sereal};
+    return MAGIC . chr($type << 4 | PROTOCOL_VERSION) . chr($self->{page} | $self->{_bits})
+        . varint(length $suffix) . $suffix . $frame . $body;
+}
+
+# The body compressed when that makes it shorter (as in Sereal: the
+# compressed bytes alone shorter than the body): (type, framing, bytes);
+# else (0, '', the body). The framing is Sereal's: for Snappy and
+# Zstandard a varint of the compressed length, for zlib a varint of the
+# body's length and one of the compressed length. In a Steriol document
+# the varints are in shortest form; in a Sereal document the compressed
+# length takes as many bytes as Sereal::Encoder reserves for it (found by
+# testing it as a black box), padded as Sereal's specification describes.
+sub _compress_body ($method, $level, $body, $sereal) {
+    my $n    = length $body;
+    my $blob = Steriol::Compress::compress($method, $level, $body);
+    my $m    = length $blob;
+    return (0, '', $body) unless $m < $n;
+    my $clen = $sereal ? _padded_varint($m, _sereal_width($method, $n)) : varint($m);
+    return ($method, ($method == Steriol::Compress::ZLIB() ? varint($n) : '') . $clen, $blob);
+}
+
+# The bytes Sereal::Encoder reserves for the compressed length of an n-byte
+# body: the length of the varint of a bound on the compressed size.
+sub _sereal_width ($method, $n) {
+    my $bound = $method == Steriol::Compress::SNAPPY() ? 43 + $n + int($n / 6)
+        : $method == Steriol::Compress::ZLIB()
+            ? 22 + List::Util::max(128 + int($n * 110 / 100), 128 + $n + (int($n / 31744) + 1) * 5)
+        : 11 + $n + ($n >> 8) + ($n < 131072 ? (131072 - $n) >> 11 : 0);
+    return length varint($bound);
+}
+
+# The varint of $v in exactly $w bytes: its shortest form, then the high
+# bit set on its last byte and 0x80 bytes up to a final 0x00.
+sub _padded_varint ($v, $w) {
+    my $s = varint($v);
+    my $k = length $s;
+    return $s if $k >= $w;
+    substr($s, -1, 1) = chr(ord(substr($s, -1, 1)) | 0x80);
+    return $s . ("\x80" x ($w - $k - 1)) . "\x00";
 }
 
 # The reference count of what $_[0] refers to (0 for a non-reference).
