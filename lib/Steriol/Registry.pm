@@ -2,6 +2,7 @@ package Steriol::Registry;
 
 use v5.36;
 use Exporter 'import';
+use Carp ();
 use Math::BigInt ();
 
 our $VERSION = '0.001';
@@ -11,13 +12,18 @@ use constant {
     PROTOCOL_VERSION => 1,
 
     PAGE_PERL => 0x00,
-    PAGE_RUD1 => 0x01,
+    PAGE_RUD1 => 0x04,
+
+    PAGE_BITS => 0x03,    # the two low bits of the page byte: the plugin's own
+
+    RUD1_MODE_PLAIN => 0,    # the rud1 plugin's bits: its mode
+    RUD1_MODE_SPANS => 1,    # compressed spans: not confirmed yet, rejected
 };
 
-# The built-in pages: offset => name.
+# The built-in pages: page byte (plugin id << 2, bits 0) => name.
 our %PAGE = (PAGE_PERL, 'perl', PAGE_RUD1, 'rud1');
 
-# --- the shared tags: on every page, at their Sereal values ----------------
+# --- the shared tags: on both built-in pages, at their Sereal values -------
 use constant {
     POS_0          => 0x00,
     NEG_16         => 0x10,
@@ -36,8 +42,6 @@ use constant {
     COPY           => 0x2f,
     NO             => 0x34,
     YES            => 0x35,
-    RATIONAL       => 0x36,
-    SWITCH         => 0x37,
     FLOAT_128      => 0x38,
     NEG_VARINT     => 0x3c,
     PACKET_START   => 0x3d,
@@ -54,7 +58,8 @@ use constant {
     EXT_UNDEF_DEADLY   => 0xff,
 };
 
-# --- page 0x00, Perl: the Perl-only tags -----------------------------------
+# --- plugin 0, Perl (page byte 0x00): the Perl-only tags. 0x36 and 0x37 stay
+# reserved, as in Sereal.
 use constant {
     LONG_DOUBLE     => 0x24,
     OBJECT          => 0x2c,
@@ -68,14 +73,17 @@ use constant {
     TRUE            => 0x3b,
 };
 
-# --- page 0x01, rud1: rud1's own tags, in the Perl-only and reserved slots ----
+# --- plugin 1, rud1 (page bytes 0x04 to 0x07): rud1's own tags, in the
+# Perl-only slots and in Sereal's two reserved ones.
 use constant {
-    R_EXACT   => 0x2c,
-    R_TYPED   => 0x2d,
-    R_STATE   => 0x30,
-    R_PACKED  => 0x31,
-    R_POS_INF => 0x32,
-    R_NEG_INF => 0x33,
+    R_EXACT    => 0x2c,
+    R_TYPED    => 0x2d,
+    R_STATE    => 0x30,
+    R_PACKED   => 0x31,
+    R_POS_INF  => 0x32,
+    R_NEG_INF  => 0x33,
+    R_RATIONAL => 0x36,
+    R_SPAN     => 0x37,
 };
 
 my @SHARED_NAME;
@@ -89,9 +97,9 @@ for my $t (0 .. 127) {
         : sprintf('RESERVED_0x%02x', $t);
 }
 @SHARED_NAME[ 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2e, 0x2f,
-    0x34, 0x35, 0x36, 0x37, 0x38, 0x3c, 0x3d, 0x3e, 0x3f ] = qw(
+    0x34, 0x35, 0x38, 0x3c, 0x3d, 0x3e, 0x3f ] = qw(
     VARINT ZIGZAG FLOAT DOUBLE UNDEF BINARY STR_UTF8 REFN REFP HASH ARRAY ALIAS COPY
-    NO YES RATIONAL SWITCH FLOAT_128 NEG_VARINT PACKET_START EXTEND PAD);
+    NO YES FLOAT_128 NEG_VARINT PACKET_START EXTEND PAD);
 
 our @PERL_TAG_NAME = @SHARED_NAME;
 @PERL_TAG_NAME[ 0x24, 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x39, 0x3a, 0x3b ] = qw(
@@ -99,11 +107,12 @@ our @PERL_TAG_NAME = @SHARED_NAME;
     CANONICAL_UNDEF FALSE TRUE);
 
 our @RUD1_TAG_NAME = @SHARED_NAME;
-@RUD1_TAG_NAME[ 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33 ] = qw(EXACT TYPED STATE PACKED POS_INF NEG_INF);
+@RUD1_TAG_NAME[ 0x2c, 0x2d, 0x30, 0x31, 0x32, 0x33, 0x36, 0x37 ] =
+    qw(EXACT TYPED STATE PACKED POS_INF NEG_INF RATIONAL SPAN);
 
 my @SHARED = qw(
     POS_0 NEG_16 VARINT ZIGZAG FLOAT DOUBLE UNDEF BINARY STR_UTF8 REFN REFP
-    HASH ARRAY ALIAS COPY NO YES RATIONAL SWITCH FLOAT_128 NEG_VARINT
+    HASH ARRAY ALIAS COPY NO YES FLOAT_128 NEG_VARINT
     PACKET_START EXTEND PAD ARRAYREF_0 HASHREF_0 SHORT_BINARY_0 TRACK_FLAG
     EXT_DECLARE EXT_VSTRING_BINARY EXT_VSTRING_UTF8 EXT_UNDEF_DEADLY
 );
@@ -111,9 +120,10 @@ my @PERL = qw(
     LONG_DOUBLE OBJECT OBJECTV WEAKEN REGEXP OBJECT_FREEZE OBJECTV_FREEZE
     CANONICAL_UNDEF FALSE TRUE @PERL_TAG_NAME
 );
-my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF @RUD1_TAG_NAME);
-my @CORE = qw(MAGIC PROTOCOL_VERSION PAGE_PERL PAGE_RUD1 %PAGE
-    tag_name page_name varint zigzag);
+my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF R_RATIONAL R_SPAN
+    RUD1_MODE_PLAIN RUD1_MODE_SPANS @RUD1_TAG_NAME);
+my @CORE = qw(MAGIC PROTOCOL_VERSION PAGE_PERL PAGE_RUD1 PAGE_BITS %PAGE
+    tag_name page_name page_id page_bits varint zigzag);
 
 our @EXPORT_OK   = (@CORE, @SHARED, @PERL, @RUD1);
 our %EXPORT_TAGS = (
@@ -124,18 +134,37 @@ our %EXPORT_TAGS = (
 );
 
 sub tag_name ($page, $byte) {
+    $page &= ~PAGE_BITS & 0xff;
     my $names = $page == PAGE_PERL ? \@PERL_TAG_NAME : $page == PAGE_RUD1 ? \@RUD1_TAG_NAME : undef;
     return sprintf('0x%02x', $byte) unless $names;
     my $name = $names->[ $byte & 0x7f ];
     return $byte & TRACK_FLAG ? "$name+T" : $name;
 }
 
+sub page_id   ($page) { $page >> 2 }
+sub page_bits ($page) { $page & PAGE_BITS }
+
+# The threads option of the encoders and decoders: "auto" (the default), or
+# a whole number of threads, 0 meaning none. STERIOL_THREADS overrides it.
+# The pure-Perl backends accept it and run single-threaded.
+sub check_threads ($self) {
+    my $t = $ENV{STERIOL_THREADS} // $self->{threads} // 'auto';
+    Carp::croak('Steriol: threads is "auto" or a whole number') unless $t eq 'auto' || $t =~ /\A[0-9]+\z/;
+    $self->{threads} = $t;
+    return;
+}
+
+# The name of the plugin a page byte names, with its two bits when they
+# are not 0.
 sub page_name ($page) {
-    return $PAGE{$page} if exists $PAGE{$page};
-    if (my $p = Steriol::Plugin->can('by_offset') && Steriol::Plugin->by_offset($page)) {
-        return $p->name;
+    my $base = $page & ~PAGE_BITS & 0xff;
+    my $name = $PAGE{$base};
+    if (!defined $name && (my $p = Steriol::Plugin->can('by_offset') && Steriol::Plugin->by_offset($base))) {
+        $name = $p->name;
     }
-    return sprintf('unassigned 0x%02x', $page);
+    $name //= sprintf('unassigned 0x%02x', $base);
+    $name .= ' (' . ($base == PAGE_RUD1 ? 'mode' : 'bits') . ' ' . ($page & PAGE_BITS) . ')' if $page & PAGE_BITS;
+    return $name;
 }
 
 # The shortest varint of a non-negative integer, native or Math::BigInt.
@@ -188,17 +217,20 @@ Steriol::Registry - the pages, the tags and the varints of Steriol 1
 
     say tag_name(PAGE_PERL, 0xa8);      # REFN+T
     say tag_name(PAGE_RUD1, 0x29);      # STR
-    say page_name(0x01);                # rud1
+    say page_name(0x04);                # rud1
     my $bytes = varint(300);            # "\xAC\x02"
     my $zz    = zigzag(-3);             # "\x05"
 
 =head1 DESCRIPTION
 
-A Steriol document names one plugin in its header: an offset of one byte,
-the page. Every type byte in the document belongs to that page. Page 0x00
-is the Perl plugin, page 0x01 the rud1 plugin; 0x02 to 0xFF are
-unassigned. Every type byte is a 7-bit type plus the track flag 0x80; the
-shared tags have their Sereal values and meanings on every page. See
+A Steriol document names one plugin in its header by one byte, the page:
+the plugin id (0 to 63) shifted left by 2, plus two low bits that belong
+to the plugin. Every type byte in the document belongs to that plugin's
+page. Plugin 0 is Perl (page bytes 0x00 to 0x03; its flags are not
+defined yet, so only 0x00 is valid), plugin 1 is rud1 (0x04 to 0x07, the
+bits its mode); the plugins 2 to 63 (0x08 to 0xFF) are for third parties.
+Every type byte is a 7-bit type plus the track flag 0x80; the shared tags
+have their Sereal values and meanings on both built-in pages. See
 L<Steriol::Spec/"PAGES AND THE REGISTRY">.
 
 This module is the one table of pages and tags. The backends, the dumper
@@ -211,14 +243,15 @@ and L<Steriol::Plugin> look them up here.
 =item C<:core>
 
 C<MAGIC> (C<"=\xF3tl">), C<PROTOCOL_VERSION> (1), C<PAGE_PERL> (0x00),
-C<PAGE_RUD1> (0x01), C<%PAGE>, and the functions below.
+C<PAGE_RUD1> (0x04), C<PAGE_BITS> (0x03), C<%PAGE>, and the functions
+below.
 
 =item C<:perl>
 
-C<:core>, the shared tags and the Perl-only tags. Shared, on every page:
+C<:core>, the shared tags and the Perl-only tags. Shared, on both pages:
 C<POS_0>, C<NEG_16>, C<VARINT>, C<ZIGZAG>, C<FLOAT>, C<DOUBLE>, C<UNDEF>,
 C<BINARY>, C<STR_UTF8>, C<REFN>, C<REFP>, C<HASH>, C<ARRAY>, C<ALIAS>,
-C<COPY>, C<NO>, C<YES>, C<RATIONAL>, C<SWITCH>, C<FLOAT_128>,
+C<COPY>, C<NO>, C<YES>, C<FLOAT_128>,
 C<NEG_VARINT>, C<PACKET_START>, C<EXTEND>, C<PAD>, C<ARRAYREF_0>,
 C<HASHREF_0>, C<SHORT_BINARY_0>, C<TRACK_FLAG>, and the extended ids
 C<EXT_DECLARE>, C<EXT_VSTRING_BINARY>, C<EXT_VSTRING_UTF8>,
@@ -230,7 +263,9 @@ C<CANONICAL_UNDEF>, C<FALSE>, C<TRUE>; and C<@PERL_TAG_NAME>.
 
 C<:core>, the shared tags and rud1's own: C<R_EXACT> (0x2C),
 C<R_TYPED> (0x2D), C<R_STATE> (0x30), C<R_PACKED> (0x31), C<R_POS_INF>
-(0x32), C<R_NEG_INF> (0x33); and C<@RUD1_TAG_NAME>.
+(0x32), C<R_NEG_INF> (0x33), C<R_RATIONAL> (0x36), C<R_SPAN> (0x37); the
+modes C<RUD1_MODE_PLAIN> (0) and C<RUD1_MODE_SPANS> (1); and
+C<@RUD1_TAG_NAME>.
 
 =item C<:all>
 
@@ -249,8 +284,17 @@ is set.
 
 =head2 page_name
 
-The name of a page offset: C<perl>, C<rud1>, the name of a registered
-L<Steriol::Plugin>, or C<unassigned 0xNN>.
+The name of the plugin of a page byte: C<perl>, C<rud1>, the name of a
+registered L<Steriol::Plugin>, or C<unassigned 0xNN>; followed by
+C<(mode N)> (rud1) or C<(bits N)> when the two low bits are not 0.
+
+=head2 page_id
+
+The plugin id of a page byte: the byte shifted right by 2.
+
+=head2 page_bits
+
+The two low bits of a page byte, which belong to the plugin.
 
 =head2 varint
 

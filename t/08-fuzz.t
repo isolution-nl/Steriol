@@ -40,7 +40,7 @@ sub mutate ($doc) {
 }
 
 sub random_doc () {
-    my $page = rand() < 0.5 ? "\x00" : "\x01";
+    my $page = rand() < 0.5 ? "\x00" : "\x04";
     my $body = join '', map { chr(rand() < 0.5 ? $interesting[ rand @interesting ] : int rand 256) } 1 .. 1 + int rand 24;
     return "=\xF3tl\x01" . $page . "\x00" . $body;
 }

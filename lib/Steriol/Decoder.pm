@@ -43,7 +43,7 @@ Steriol::Decoder - the Steriol decoder, object interface
 
 The object interface to the Steriol decoder. The option names are
 Sereal's where Sereal has the same option. The work is done by a backend:
-C<Steriol::Decoder::XS> when it is installed (a later release), else the
+C<Steriol::Decoder::XS> when it was built (a C compiler at install time), else the
 pure-Perl reference implementation L<Steriol::Decoder::PP>. Setting
 C<STERIOL_PP=1> in the environment before the module loads forces the
 pure-Perl backend. Both backends give the same results.
@@ -100,7 +100,7 @@ of their FREEZE results, without calling THAW.
 
 =item C<max_recursion_depth>
 
-The deepest nesting accepted; default 10000.
+The deepest nesting accepted (C<[[1]]> is 2 deep); default 10000.
 
 =item C<max_num_hash_entries>, C<max_num_array_entries>, C<max_string_length>
 

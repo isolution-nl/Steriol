@@ -27,7 +27,7 @@ my $hdr = dump_steriol(Steriol::Encoder->new->encode(1, 'meta'));
 like($hdr, qr/OPT-SUFFIX 0x01 \(user metadata follows\)\n\s+-- header body\n.*"meta"/s, 'header body');
 
 my $rud1 = dump_steriol(Steriol::Encoder->new({ plugin => 'rud1' })->encode(0.5));
-like($rud1, qr/PAGE 0x01 rud1.*TYPED.*"f64".*RATIONAL/s, 'rud1 page names');
+like($rud1, qr/PAGE 0x04 rud1.*TYPED.*"f64".*RATIONAL/s, 'rud1 page names');
 
 my ($bad, $err) = dump_steriol("=\xF3tl\x01\x00\x00\x42\x01");
 like($bad, qr/ARRAYREF_2\n.*POS_1  1\nerror: Steriol: truncated document at byte offset 9\n\z/, 'dump up to the error');

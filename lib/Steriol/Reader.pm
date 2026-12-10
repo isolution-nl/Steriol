@@ -20,6 +20,7 @@ sub new ($class, %a) {
         depth => 0,
         max_depth  => $a{max_recursion_depth} // 10000,
         max_string => $a{max_string_length} // 0,
+        page_bits  => $a{page_bits} // 0,
     }, $class;
     return $self;
 }
@@ -28,6 +29,7 @@ sub pos       ($self) { $self->{p} }
 sub end       ($self) { $self->{end} }
 sub remaining ($self) { $self->{end} - $self->{p} }
 sub at_end    ($self) { $self->{p} >= $self->{end} }
+sub page_bits ($self) { $self->{page_bits} }
 
 sub fail ($self, $msg, $at = undef) {
     $at //= $self->{p};
@@ -207,6 +209,11 @@ nothing above U+10FFFF) and decoded to characters.
 =head2 check_string_length
 
 Croaks when a length exceeds C<max_string_length>.
+
+=head2 page_bits
+
+The two low bits of the page byte of a third-party plugin's document,
+which the plugin defines (0 for the built-in pages, which check their own).
 
 =head2 enter, leave
 

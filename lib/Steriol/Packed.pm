@@ -99,7 +99,7 @@ L</new> refuses a value that the element type cannot hold exactly: an
 integer out of range, a fraction for an integer type, or a number that
 C<f32> would round. Float elements are raw IEEE data, so infinities and
 NaN are allowed in them (unlike C<DOUBLE> on the rud1 page, see
-L<Steriol::Spec/"THE RUD1 PAGE (0x01)">).
+L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">).
 
 =head1 METHODS
 
@@ -136,7 +136,7 @@ The size of one element in bytes.
 
 =head1 SEE ALSO
 
-L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (0x01)">.
+L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">.
 
 =head1 AUTHOR
 

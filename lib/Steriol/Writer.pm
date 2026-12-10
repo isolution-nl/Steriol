@@ -7,7 +7,16 @@ use Steriol::Registry ();
 our $VERSION = '0.001';
 $Carp::Internal{ +__PACKAGE__ }++;
 
-sub new ($class) { bless { buf => '' }, $class }
+sub new ($class) { bless { buf => '', page_bits => 0 }, $class }
+
+# The two low bits of the page byte, which belong to the plugin: a
+# plugin's encode handler may set them.
+sub page_bits ($self, $bits = undef) {
+    return $self->{page_bits} unless defined $bits;
+    Carp::croak('Steriol::Writer: page_bits is 0 to 3') unless $bits =~ /\A[0-3]\z/;
+    $self->{page_bits} = 0 + $bits;
+    return $self;
+}
 
 sub byte   ($self, $b) { $self->{buf} .= chr($b); return $self }
 sub bytes  ($self, $s) {
@@ -89,6 +98,15 @@ The number of bytes so far.
 =head2 buffer
 
 The bytes.
+
+=head2 page_bits
+
+    $w->page_bits(1);
+    my $bits = $w->page_bits;
+
+The two low bits of the page byte, which belong to the plugin: an encode
+handler may set them (0 to 3; 0 by default), and the encoder writes them
+in the header.
 
 =head1 SEE ALSO
 

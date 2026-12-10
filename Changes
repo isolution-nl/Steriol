@@ -5,13 +5,20 @@ Revision history for Steriol
     - Steriol protocol 1: the format, specified in Steriol::Spec, a
       modified and incompatible derivative of the Sereal 7.00
       specification, with its own name and magic.
-    - Pages: one plugin per document, named in the header. Page 0x00
-      Perl, page 0x01 rud1, 0x02 to 0xFF for registered third parties
-      (Steriol::Plugin).
+    - Pages: one plugin per document, named in the header's page byte
+      (plugin id << 2, plus 2 bits the plugin owns). Perl 0x00, rud1
+      0x04, further ids for registered third parties (Steriol::Plugin).
     - The pure-Perl reference encoder and decoder (Steriol::Encoder::PP,
-      Steriol::Decoder::PP), behind Steriol::Encoder and Steriol::Decoder;
-      STERIOL_PP=1 forces them once an XS backend exists.
+      Steriol::Decoder::PP), behind Steriol::Encoder and Steriol::Decoder.
+    - The XS backend (Steriol::Encoder::XS, Steriol::Decoder::XS), built
+      when a C compiler is found: new MIT C, a Perl-free core in
+      src/steriol_core.h. Unusual cases go to the PP code, so both
+      backends give the same results and messages. STERIOL_PP=1 forces PP;
+      Steriol::XS->stats counts the hand-offs.
+    - The threads option: worker threads check large UTF-8 text when
+      decoding (STERIOL_THREADS overrides; 0 is off).
     - Integers of any size, exact rationals, strict UTF-8, exact trees
       (Steriol::Exact), typed values, states, packed arrays, ordered
-      records (Steriol::Hash::Ordered).
+      records (Steriol::Hash::Ordered), Steriol::Sint for rud1's ZIGZAG.
+    - Sereal's option and method names where Sereal has the same feature.
     - steriol_dump: an annotated hex dump of a document.

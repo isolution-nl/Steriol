@@ -6,6 +6,7 @@ use B ();
 use Carp ();
 use POSIX ();
 use Scalar::Util qw(blessed reftype refaddr isweak);
+use overload ();
 use Math::BigInt ();
 use Math::BigRat ();
 use Steriol::Registry qw(:all);
@@ -16,7 +17,9 @@ $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(
     plugin croak_on_bless refuse_objects no_bless_objects freeze_callbacks
-    max_recursion_depth canonical no_shared_hashkeys
+    max_recursion_depth canonical no_shared_hashkeys sort_keys canonical_refs
+    dedupe_strings aliased_dedupe_strings undef_unknown stringify_unknown warn_unknown
+    threads
 );
 
 # The immortals: a reference to one of them is written as such.
@@ -33,25 +36,46 @@ sub new ($class, $opt = undef) {
     my %self = (max_recursion_depth => 10000, %$opt);
     my $plugin = $self{plugin} // 'perl';
     if ($plugin eq 'perl' || $plugin eq '0') { $self{page} = PAGE_PERL }
-    elsif ($plugin eq 'rud1' || $plugin eq '1') { $self{page} = PAGE_RUD1 }
+    elsif ($plugin eq 'rud1' || $plugin eq '4') { $self{page} = PAGE_RUD1 }
     else {
         require Steriol::Plugin;
         my $p = Steriol::Plugin->by_name($plugin)
-            // ($plugin =~ /\A[0-9]+\z/ ? Steriol::Plugin->by_offset($plugin) : undef)
+            // ($plugin =~ /\A[0-9]+\z/ && !($plugin & PAGE_BITS) ? Steriol::Plugin->by_offset($plugin) : undef)
             // Carp::croak("Steriol: unknown plugin '$plugin'");
         $self{page} = $p->offset;
     }
     Carp::croak('Steriol: max_recursion_depth is a positive whole number')
         unless $self{max_recursion_depth} =~ /\A[1-9][0-9]*\z/;
+    Carp::croak('Steriol: undef_unknown and stringify_unknown are mutually exclusive')
+        if $self{undef_unknown} && $self{stringify_unknown};
+    $self{sort_keys} //= $self{canonical} ? 2 : 0;
+    Carp::croak('Steriol: sort_keys is 0, 1, 2 or 3') unless $self{sort_keys} =~ /\A[0-3]\z/;
+    $self{warn_unknown} //= 0;
+    Carp::croak('Steriol: warn_unknown is an integer') unless $self{warn_unknown} =~ /\A-?[0-9]+\z/;
+    Steriol::Registry::check_threads(\%self);
     return bless \%self, $class;
 }
 
 sub page ($self) { $self->{page} }
 
+sub encode_to_file ($self, $file, $data, $append = 0) {
+    $self = $self->new unless ref $self;
+    my $doc = $self->encode($data);
+    my $mode = $append ? '>>' : '>';
+    open(my $fh, $mode, $file)
+        or Carp::croak("Steriol: cannot open '$file' for " . ($append ? 'appending' : 'writing') . ": $!");
+    binmode $fh;
+    print {$fh} $doc or Carp::croak("Steriol: cannot write to '$file': $!");
+    close $fh or Carp::croak("Steriol: cannot close '$file': $!");
+    return;
+}
+
 sub encode ($self, $data, $header = undef) {
+    local $self->{_bits} = 0;
     my $suffix = defined $header ? "\x01" . $self->_body($header) : '';
-    return MAGIC . chr(PROTOCOL_VERSION) . chr($self->{page})
-        . varint(length $suffix) . $suffix . $self->_body($data);
+    my $body   = $self->_body($data);
+    return MAGIC . chr(PROTOCOL_VERSION) . chr($self->{page} | $self->{_bits})
+        . varint(length $suffix) . $suffix . $body;
 }
 
 sub _body ($self, $data) {
@@ -68,7 +92,9 @@ sub _body ($self, $data) {
         return $s->{buf};
     }
     my $w = Steriol::Writer->new;
+    $w->page_bits($self->{_bits});
     Steriol::Plugin->by_offset($page)->encode_body($w, $data);
+    $self->{_bits} = $w->page_bits;
     return $w->buffer;
 }
 
@@ -111,12 +137,28 @@ sub _hash_entries ($h) {
     return map { [ $_, $h->{$_}, refaddr(\$h->{$_}), isweak($h->{$_}) ] } keys %$h;
 }
 
+# The hash entries in the order of sort_keys: 0 as stored, 1 by the length
+# of the key's bytes (UTF-8 for a text key), then its bytes, then text after
+# bytes; 2 in Perl's cmp order; 3 in reverse cmp order. Ordered hashes keep
+# their order.
 sub _sorted_entries ($s, $h) {
     my @e = _hash_entries($h);
     my $t = tied %$h;
-    @e = sort { $a->[0] cmp $b->[0] } @e
-        if $s->{o}{canonical} && !(ref $t && ref $t eq 'Steriol::Hash::Ordered');
-    return @e;
+    my $sk = $s->{o}{sort_keys};
+    return @e if !$sk || (ref $t && ref $t eq 'Steriol::Hash::Ordered');
+    return sort { $a->[0] cmp $b->[0] } @e if $sk == 2;
+    return sort { $b->[0] cmp $a->[0] } @e if $sk == 3;
+    return map { $_->[1] }
+        sort { length($a->[0]) <=> length($b->[0]) || $a->[0] cmp $b->[0] || $a->[2] <=> $b->[2] }
+        map { my $k = $_->[0]; my $u = utf8::is_utf8($k) ? 1 : 0; utf8::encode($k) if $u; [ $k, $_, $u ] } @e;
+}
+
+# A plain string value: what _emit_scalar writes as a string.
+sub _plain_string ($v) {
+    return 0 if !defined $v || ref $v || builtin::is_bool($v);
+    my $rt = ref \$v;
+    return 0 if $rt eq 'GLOB' || $rt eq 'VSTRING';
+    return !builtin::created_as_number($v);
 }
 
 sub _array_entries ($a) {
@@ -127,14 +169,21 @@ sub _array_entries ($a) {
         0 .. $#$a;
 }
 
-sub _is_value_class ($v) {
-    return $v->isa('Math::BigInt') && !$v->isa('Math::BigFloat') || $v->isa('Math::BigRat');
+# The classes written as values, not as objects: Math::BigInt on both
+# pages; Math::BigRat on the rud1 page only (the Perl page keeps to
+# Sereal's tags, so there a Math::BigRat is an object like any other).
+sub _is_value_class ($v, $rud1 = 0) {
+    return $v->isa('Math::BigInt') && !$v->isa('Math::BigFloat') || $rud1 && $v->isa('Math::BigRat');
 }
 
 sub _scan ($s, $v, $slot, $weak, $depth) {
-    _depth($s, $depth);
+    _depth($s, $depth + (ref $v ? 1 : 0));
     if (defined $slot) {
         return if $s->{count}{$slot}++;
+        if ($s->{o}{aliased_dedupe_strings} && !ref $v && _plain_string($v) && length($v) > 3) {
+            $s->{scount}{ (utf8::is_utf8($v) ? 'u' : 'b') . $v }++;
+            return;
+        }
     }
     return unless ref $v;
     my $ra = refaddr $v;
@@ -196,9 +245,41 @@ sub _emit ($s, $v, $slot, $in_slot, $weak, $depth) {
         vec($s->{buf}, $at, 8) |= TRACK_FLAG;
         return;
     }
+    if (defined $slot && $s->{o}{aliased_dedupe_strings} && !ref $v && _plain_string($v) && length($v) > 3) {
+        my $id = (utf8::is_utf8($v) ? 'u' : 'b') . $v;
+        if ($s->{scount}{$id} > 1) {
+            if (defined(my $o = $s->{soff}{$id})) {
+                $s->{buf} .= chr(ALIAS) . varint($o);
+                return;
+            }
+            my $at = length $s->{buf};
+            $s->{soff}{$id} = $at + 1;
+            _emit_string($s, $v);
+            vec($s->{buf}, $at, 8) |= TRACK_FLAG;
+            return;
+        }
+    }
     _emit_value($s, $v, $weak, $depth);
     return;
 }
+
+# A value that has no form on the Perl page (code, globs, I/O handles and
+# the like): an error, or undef or a string by undef_unknown and
+# stringify_unknown, with a warning by warn_unknown.
+sub _unknown ($s, $v, $what) {
+    my $o = $s->{o};
+    _fail($s, "cannot encode $what") unless $o->{undef_unknown} || $o->{stringify_unknown};
+    my $w = $o->{warn_unknown};
+    if ($w && !($w < 0 && blessed($v) && overload::Method($v, '""'))) {
+        Carp::carp("Steriol: cannot encode $what at " . _where($s) . ', written as '
+            . ($o->{undef_unknown} ? 'undef' : 'a string'));
+    }
+    if ($o->{undef_unknown}) { $s->{buf} .= chr(UNDEF); return }
+    _emit_string($s, "$v");
+    return;
+}
+
+my %KNOWN_REF = map { $_ => 1 } qw(ARRAY HASH SCALAR REF VSTRING);
 
 sub _emit_value ($s, $v, $weak, $depth) {
     return _emit_scalar($s, $v) unless ref $v;
@@ -216,6 +297,10 @@ sub _emit_value ($s, $v, $weak, $depth) {
         _emit_string($s, $pat);
         _emit_string($s, $mods);
         return;
+    }
+    if (($s->{o}{undef_unknown} || $s->{o}{stringify_unknown}) && !$KNOWN_REF{ reftype $v }
+        && !(defined $class && !$s->{o}{no_bless_objects} && $s->{frozen}{$ra})) {
+        return _unknown($s, $v, 'a ' . reftype($v) . ' reference');
     }
     if ($weak) {
         _fail($s, 'a weak reference to data that nothing in the data holds strongly: it would decode as undef')
@@ -255,7 +340,7 @@ sub _emit_ref ($s, $v, $ra, $repeated, $depth) {
             $s->{off}{$ra} = _pos($s);
             $s->{buf} .= chr(ARRAY | TRACK_FLAG) . varint(scalar @e);
         }
-        elsif (@e < 16) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
+        elsif (@e < 16 && !$s->{o}{canonical_refs}) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
         else            { $s->{buf} .= chr(REFN) . chr(ARRAY) . varint(scalar @e) }
         for my $i (0 .. $#e) {
             push @{ $s->{path} }, "->[$i]";
@@ -271,7 +356,7 @@ sub _emit_ref ($s, $v, $ra, $repeated, $depth) {
             $s->{off}{$ra} = _pos($s);
             $s->{buf} .= chr(HASH | TRACK_FLAG) . varint(scalar @e);
         }
-        elsif (@e < 16) { $s->{buf} .= chr(HASHREF_0 + @e) }
+        elsif (@e < 16 && !$s->{o}{canonical_refs}) { $s->{buf} .= chr(HASHREF_0 + @e) }
         else            { $s->{buf} .= chr(REFN) . chr(HASH) . varint(scalar @e) }
         for my $e (@e) {
             push @{ $s->{path} }, "->{$e->[0]}";
@@ -358,7 +443,7 @@ sub _emit_big ($s, $v) {
     if ($v->is_inf) { $s->{buf} .= chr(DOUBLE) . pack('d<', $v->is_neg ? -9**9**9 : 9**9**9); return }
     if ($v->isa('Math::BigRat')) {
         return _emit_bigint($s, $v->numerator) if $v->is_int;
-        $s->{buf} .= chr(RATIONAL);
+        $s->{buf} .= chr(R_RATIONAL);
         _emit_bigint($s, $v->numerator);
         _emit_bigint($s, $v->denominator);
         return;
@@ -370,7 +455,7 @@ sub _emit_scalar ($s, $v) {
     if (!defined $v) { $s->{buf} .= chr(UNDEF); return }
     if (builtin::is_bool($v)) { $s->{buf} .= chr($v ? YES : NO); return }
     my $rt = ref \$v;
-    _fail($s, 'cannot encode a glob') if $rt eq 'GLOB';
+    return _unknown($s, $v, 'a glob') if $rt eq 'GLOB';
     if ($rt eq 'VSTRING') {
         my $spelling = _vstring_spelling($v);
         my $id = $v =~ /[^\x00-\x7f]/ ? EXT_VSTRING_UTF8 : EXT_VSTRING_BINARY;
@@ -383,7 +468,23 @@ sub _emit_scalar ($s, $v) {
         $s->{buf} .= chr(DOUBLE) . pack('d<', $v);
         return;
     }
-    _emit_string($s, $v);
+    _emit_value_string($s, $v);
+    return;
+}
+
+# A string value: a COPY of an equal earlier string under dedupe_strings
+# (and aliased_dedupe_strings, where no ALIAS is possible).
+sub _emit_value_string ($s, $str) {
+    my $o = $s->{o};
+    if (($o->{dedupe_strings} || $o->{aliased_dedupe_strings}) && length($str) > 3) {
+        my $id = (utf8::is_utf8($str) ? 'u' : 'b') . $str;
+        if (defined(my $off = $s->{keys}{$id})) {
+            $s->{buf} .= chr(COPY) . varint($off);
+            return;
+        }
+        $s->{keys}{$id} = _pos($s);
+    }
+    _emit_string($s, $str);
     return;
 }
 
@@ -403,7 +504,7 @@ sub _r_fail ($s, $what) {
 }
 
 sub _r_emit ($s, $v, $depth, $weak) {
-    _depth($s, $depth);
+    _depth($s, $depth + (ref $v ? 1 : 0));
     if (!ref $v) {
         if (!defined $v) { $s->{buf} .= chr(UNDEF); return }
         if (builtin::is_bool($v)) { $s->{buf} .= chr($v ? YES : NO); return }
@@ -415,7 +516,7 @@ sub _r_emit ($s, $v, $depth, $weak) {
             return _r_float($s, $v);
         }
         utf8::upgrade($v);
-        return _emit_string($s, $v);
+        return _emit_value_string($s, $v);
     }
     _r_fail($s, 'a weak reference') if $weak;
     my $ra = refaddr $v;
@@ -423,7 +524,7 @@ sub _r_emit ($s, $v, $depth, $weak) {
     local $s->{onstack}{$ra} = 1;
     my $class = blessed $v;
     if (defined $class) {
-        if (_is_value_class($v)) {
+        if (_is_value_class($v, 1)) {
             if ($v->is_nan) { _r_fail($s, 'NaN') }
             if ($v->is_inf) { $s->{buf} .= chr($v->is_neg ? R_NEG_INF : R_POS_INF); return }
             return _emit_big($s, $v);
@@ -469,7 +570,11 @@ sub _r_emit ($s, $v, $depth, $weak) {
             return;
         }
         if ($class eq 'Steriol::Bytes') {
-            _emit_string($s, $v->bytes);
+            _emit_value_string($s, $v->bytes);
+            return;
+        }
+        if ($class eq 'Steriol::Sint') {
+            $s->{buf} .= chr(ZIGZAG) . zigzag($v->value);
             return;
         }
         _r_fail($s, "an object of class '$class'");
@@ -514,7 +619,10 @@ sub _r_float ($s, $x) {
     _r_fail($s, 'NaN') if $x != $x;
     if ($x == 9**9**9)  { $s->{buf} .= chr(R_POS_INF); return }
     if ($x == -9**9**9) { $s->{buf} .= chr(R_NEG_INF); return }
-    _r_fail($s, 'the f64 -0.0 (its exact rational is 0)') if $x == 0 && sprintf('%g', $x) eq '-0';
+    if ($x == 0 && sprintf('%g', $x) eq '-0') {
+        Carp::carp('Steriol: rud1 has one zero: the f64 -0.0 is written as 0, without its sign, at ' . _where($s));
+        $x = 0.0;
+    }
     $s->{buf} .= chr(R_TYPED);
     _r_str($s, 'f64');
     return _emit_big($s, _exact_of_double($x));

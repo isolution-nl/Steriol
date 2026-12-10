@@ -53,7 +53,7 @@ for my $n ('18446744073709551616', '-18446744073709551617', '1' . '0' x 100, '-'
     is("$r", '-22/7', 'rational');
     my $big = rt(Math::BigRat->new('1/' . '3' x 30));
     is("$big", '1/' . '3' x 30, 'rational with a big denominator');
-    is(rt(Math::BigRat->new('6/3')), 2, 'an integral rational is an integer');
+    is(rt(Math::BigRat->new('6/3')), 2, 'an integral rational');
 }
 
 # --- structure -------------------------------------------------------------

@@ -17,11 +17,11 @@ use Scalar::Util qw(weaken);
 
 my $enc = Steriol::Encoder->new({ plugin => 'rud1' });
 my $dec = Steriol::Decoder->new;
-is($enc->page, 1, 'the rud1 page');
-is(Steriol::Encoder->new({ plugin => 1 })->page, 1, 'the rud1 page by offset');
+is($enc->page, 4, 'the rud1 page');
+is(Steriol::Encoder->new({ plugin => 4 })->page, 4, 'the rud1 page by its byte');
 sub rt ($v) { $dec->decode($enc->encode($v)) }
 
-is(substr($enc->encode(1), 0, 7), "=\xF3tl\x01\x01\x00", 'header names page 0x01');
+is(substr($enc->encode(1), 0, 7), "=\xF3tl\x01\x04\x00", 'header names page 0x04');
 
 # --- values ------------------------------------------------------------------
 is(show(rt($_)), show($_), "integer $_") for 0, -1, 300, -300, ~0, -9223372036854775807 - 1;
@@ -96,7 +96,6 @@ is(show(rt([ !!1, !!0, undef ])), show([ !!1, !!0, undef ]), 'booleans and the e
 # --- what the rud1 page refuses ------------------------------------------------
 my @refused = (
     [ 'NaN',               9**9**9 / 9**9**9,               qr/no form for NaN at \$data/ ],
-    [ 'negative zero',     -0.0,                            qr/no form for the f64 -0\.0/ ],
     [ 'scalar ref',        [ \1 ],                          qr/no form for a scalar reference: rud1 has no references at \$data->\[0\]/ ],
     [ 'code ref',          { f => sub {} },                 qr/no form for a CODE reference at \$data->\{f\}/ ],
     [ 'object',            [ bless {}, 'Foo' ],             qr/no form for an object of class 'Foo' at \$data->\[0\]/ ],
@@ -107,6 +106,17 @@ my @refused = (
     [ 'weak ref',          do { my $k = [1]; my $a = [ $k, $k ]; weaken($a->[1]); $a }, qr/no form for a weak reference at \$data->\[1\]/ ],
     [ 'Math::BigFloat',    do { require Math::BigFloat; Math::BigFloat->new('1.5') }, qr/no form for an object of class 'Math::BigFloat'/ ],
 );
+{
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+    my $doc = $enc->encode([ -0.0 ]);
+    is(unpack('H*', $doc), unpack('H*', $enc->encode([ 0.0 ])), 'the f64 -0.0 is written as 0');
+    is(scalar @w, 1, 'with one warning');
+    like($w[0] // '', qr/\ASteriol: rud1 has one zero: the f64 -0\.0 is written as 0, without its sign, at \$data->\[0\] at /,
+        'the warning says the sign was dropped, and where');
+    my $back = $dec->decode($doc)->[0];
+    is(sprintf('%g', $back), '0', 'and comes back as 0');
+}
 for my $c (@refused) {
     my ($name, $v, $re) = @$c;
     eval { $enc->encode($v) };

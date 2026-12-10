@@ -16,13 +16,15 @@ use Steriol::Typed;
 use Steriol::State;
 use Steriol::Packed;
 use Steriol::Bytes;
+use Steriol::Sint;
 
 our $VERSION = '0.001';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(
     refuse_objects no_bless_objects max_recursion_depth max_num_hash_entries
-    max_num_array_entries max_string_length ordered_hashes
+    max_num_array_entries max_string_length ordered_hashes no_thaw_objects
+    set_readonly set_readonly_scalars incremental max_uncompressed_size threads
 );
 
 sub new ($class, $opt = undef) {
@@ -33,9 +35,12 @@ sub new ($class, $opt = undef) {
     }
     my %self = (max_recursion_depth => 10000, max_num_hash_entries => 0,
         max_num_array_entries => 0, max_string_length => 0, %$opt);
-    for my $k (qw(max_recursion_depth max_num_hash_entries max_num_array_entries max_string_length)) {
+    $self{max_uncompressed_size} //= 0;
+    for my $k (qw(max_recursion_depth max_num_hash_entries max_num_array_entries max_string_length
+        max_uncompressed_size)) {
         Carp::croak("Steriol: $k is a whole number") unless $self{$k} =~ /\A[0-9]+\z/;
     }
+    Steriol::Registry::check_threads(\%self);
     return bless \%self, $class;
 }
 
@@ -47,25 +52,109 @@ sub looks_like_steriol ($self_or_class, $blob = undef) {
     return PROTOCOL_VERSION;
 }
 
-sub decode ($self, $blob) {
-    my ($data) = $self->_decode($blob, 1, 0);
+# The public decode methods. The input is $_[1] itself, not a copy, so
+# that incremental mode can remove the documents it has read; an optional
+# last argument receives the result too ("pass-in" style).
+
+sub decode {
+    my $self = shift;
+    my ($data, undef, $n) = $self->_decode($_[0], 1, 0, 0, $self->{incremental});
+    $self->_consumed($_[0], 0, $n);
+    $_[1] = $data if @_ > 1;
     return $data;
 }
 
-sub decode_with_header ($self, $blob) {
-    my ($data, $header) = $self->_decode($blob, 1, 1);
+sub decode_with_header {
+    my $self = shift;
+    my ($data, $header, $n) = $self->_decode($_[0], 1, 1, 0, $self->{incremental});
+    $self->_consumed($_[0], 0, $n);
+    $_[1] = $data   if @_ > 1;
+    $_[2] = $header if @_ > 2;
     return ($data, $header);
 }
 
-sub decode_only_header ($self, $blob) {
-    my (undef, $header) = $self->_decode($blob, 0, 1);
+sub decode_only_header {
+    my $self = shift;
+    my (undef, $header) = $self->_decode($_[0], 0, 1, 0, 1);
+    $self->{_consumed} = 0;
+    $_[1] = $header if @_ > 1;
     return $header;
 }
 
-sub _decode ($self, $blob, $want_body, $want_header) {
+sub decode_with_offset {
+    my $self = shift;
+    my $off  = _offset($_[0], $_[1]);
+    my ($data, undef, $n) = $self->_decode($_[0], 1, 0, $off, 1);
+    $self->_consumed($_[0], $off, $n);
+    $_[2] = $data if @_ > 2;
+    return $data;
+}
+
+sub decode_with_header_and_offset {
+    my $self = shift;
+    my $off  = _offset($_[0], $_[1]);
+    my ($data, $header, $n) = $self->_decode($_[0], 1, 1, $off, 1);
+    $self->_consumed($_[0], $off, $n);
+    $_[2] = $data   if @_ > 2;
+    $_[3] = $header if @_ > 3;
+    return ($data, $header);
+}
+
+sub decode_only_header_with_offset {
+    my $self = shift;
+    my $off  = _offset($_[0], $_[1]);
+    my (undef, $header) = $self->_decode($_[0], 0, 1, $off, 1);
+    $self->{_consumed} = 0;
+    $_[2] = $header if @_ > 2;
+    return $header;
+}
+
+sub bytes_consumed ($self) { $self->{_consumed} // 0 }
+
+sub decode_from_file {
+    my ($self, $file) = @_;
+    $self = $self->new unless ref $self;
+    open(my $fh, '<:raw', $file) or Carp::croak("Steriol: cannot open '$file' for reading: $!");
+    my $buf = do { local $/; <$fh> };
+    close $fh;
+    $buf //= '';
+    if (wantarray && $self->{incremental}) {
+        my @out;
+        push @out, $self->decode($buf) while length $buf;
+        return @out;
+    }
+    my $data = $self->decode($buf);
+    $_[2] = $data if @_ > 2;
+    return $data;
+}
+
+sub _offset ($blob, $off) {
+    Carp::croak('Steriol: the offset is a whole number') unless defined $off && $off =~ /\A[0-9]+\z/;
+    Carp::croak("Steriol: offset $off is beyond the end of the input")
+        if defined $blob && $off > length $blob;
+    return 0 + $off;
+}
+
+# Records the bytes read; in incremental mode removes them, and the bytes
+# before the offset, from the front of the input.
+sub _consumed {
+    my ($self, undef, $off, $n) = @_;
+    $self->{_consumed} = $n;
+    return unless $self->{incremental};
+    Carp::croak('Steriol: incremental decoding removes what it read from the input, which must be modifiable')
+        if Internals::SvREADONLY($_[1]);
+    substr($_[1], 0, $off + $n, '');
+    return;
+}
+
+# Decodes the document at $off. With $stream the document ends where its
+# root ends; else it must fill the input. Returns the data, the header and
+# the length of the document.
+sub _decode ($self, $blob, $want_body, $want_header, $off = 0, $stream = 0) {
     Carp::croak('Steriol: the document is undef') unless defined $blob;
     Carp::croak('Steriol: the document is not a byte string')
         unless utf8::downgrade($blob, 1);
+    $blob = substr($blob, $off) if $off;
     my $r = Steriol::Reader->new(buffer => \$blob,
         max_recursion_depth => $self->{max_recursion_depth},
         max_string_length   => $self->{max_string_length});
@@ -81,10 +170,22 @@ sub _decode ($self, $blob, $want_body, $want_header) {
                  : 'reserved';
         $r->fail("document type $type ($what) is not supported by this implementation", 4);
     }
-    my $page = $r->byte;
-    unless ($page == PAGE_PERL || $page == PAGE_RUD1) {
+    my $byte = $r->byte;
+    my $page = $byte & ~PAGE_BITS & 0xff;
+    my $bits = $byte & PAGE_BITS;
+    if ($page == PAGE_PERL) {
+        $r->fail(sprintf('the Perl plugin defines no flags yet: page byte 0x%02x', $byte), 5) if $bits;
+    }
+    elsif ($page == PAGE_RUD1) {
+        $r->fail('rud1 mode 1 (compressed spans) is not supported by this implementation', 5)
+            if $bits == RUD1_MODE_SPANS;
+        $r->fail("reserved rud1 mode $bits", 5) if $bits;
+    }
+    else {
         require Steriol::Plugin;
-        $r->fail(sprintf('unknown plugin page 0x%02x', $page), 5) unless Steriol::Plugin->by_offset($page);
+        $r->fail(sprintf('unknown plugin %d (page byte 0x%02x)', $page >> 2, $byte), 5)
+            unless Steriol::Plugin->by_offset($page);
+        $r->{page_bits} = $bits;
     }
     my $slen   = $r->count('header suffix size', $r->remaining);
     my $sstart = $r->pos;
@@ -93,28 +194,30 @@ sub _decode ($self, $blob, $want_body, $want_header) {
         my $bits = $r->byte;
         $r->fail(sprintf('reserved header bits 0x%02x are set', $bits & 0xfe), $sstart) if $bits & 0xfe;
         if ($bits & 1) {
-            $header = $self->_body($r, $page, $r->pos, $sstart + $slen) if $want_header;
+            ($header) = $self->_body($r, $page, $r->pos, $sstart + $slen) if $want_header;
         }
         else {
             $r->fail('header suffix bytes after a bitfield without user data', $sstart + 1) if $slen > 1;
         }
         $r->{p} = $sstart + $slen;
     }
-    return (undef, $header) unless $want_body;
-    my $data = $self->_body($r, $page, $r->pos, length $blob);
-    return ($data, $header);
+    return (undef, $header, 0) unless $want_body;
+    my ($data, $stop) = $self->_body($r, $page, $r->pos, length $blob, $stream);
+    return ($data, $header, $stop);
 }
 
-# Decodes one body, from $start to $end, and checks that it fills them.
-sub _body ($self, $r, $page, $start, $end) {
+# Decodes one body, from $start to $end, and checks that it fills them
+# (unless $stream). Returns the value and where it ended.
+sub _body ($self, $r, $page, $start, $end, $stream = 0) {
     my $sub = Steriol::Reader->new(buffer => $r->{b}, pos => $start, end => $end,
         max_recursion_depth => $self->{max_recursion_depth},
-        max_string_length   => $self->{max_string_length});
+        max_string_length   => $self->{max_string_length},
+        page_bits           => $r->{page_bits} // 0);
     $sub->fail('empty document body', $start) if $start >= $end;
     if ($page != PAGE_PERL && $page != PAGE_RUD1) {
         my $v = Steriol::Plugin->by_offset($page)->decode_body($sub);
-        $sub->fail('bytes after the document body') unless $sub->at_end;
-        return $v;
+        $sub->fail('bytes after the document body') unless $stream || $sub->at_end;
+        return ($v, $sub->pos);
     }
     my $s = {
         o       => $self,
@@ -131,7 +234,7 @@ sub _body ($self, $r, $page, $start, $end) {
     $s->{base} = $sub->pos;
     my $root;
     my $alias = _item($s, \$root, 0);
-    $sub->fail('bytes after the root value') unless $sub->at_end;
+    $sub->fail('bytes after the root value') unless $stream || $sub->at_end;
     %{ $s->{tracked} } = ();
     for my $w (@{ $s->{weak} }) {
         my ($slot, $at) = @$w;
@@ -139,7 +242,41 @@ sub _body ($self, $r, $page, $start, $end) {
         $sub->fail('a weak reference whose referent nothing else in the document holds', $at)
             unless defined $$slot;
     }
-    return $root;
+    _readonly($root, !$self->{set_readonly}, {}) if $self->{set_readonly} || $self->{set_readonly_scalars};
+    return ($root, $sub->pos);
+}
+
+# set_readonly: everything read only, deeply; set_readonly_scalars: the
+# non-reference scalars only. Math::BigInt and Math::BigRat are values:
+# their insides are left alone.
+sub _readonly ($v, $scalars_only, $seen) {
+    return unless ref $v;
+    my $ra = Scalar::Util::refaddr($v);
+    return if $seen->{$ra}++;
+    return if Scalar::Util::blessed($v) && ($v->isa('Math::BigInt') || $v->isa('Math::BigRat'));
+    my $type = reftype $v;
+    my $mark = sub {
+        for (@_) {
+            _readonly($_, $scalars_only, $seen) if ref $_;
+            Internals::SvREADONLY($_, 1) if !$scalars_only || !ref $_;
+        }
+    };
+    if ($type eq 'ARRAY') {
+        $mark->(@$v);
+        Internals::SvREADONLY(@$v, 1) unless $scalars_only;
+    }
+    elsif ($type eq 'HASH') {
+        if (my $t = tied %$v) {
+            _readonly($t, $scalars_only, $seen) if ref $t eq 'Steriol::Hash::Ordered';
+            return;
+        }
+        $mark->(values %$v);
+        Internals::SvREADONLY(%$v, 1) unless $scalars_only;
+    }
+    elsif ($type eq 'SCALAR' || $type eq 'REF' || $type eq 'VSTRING') {
+        $mark->($$v);
+    }
+    return;
 }
 
 sub _off ($s, $at) { $at - $s->{base} + 1 }
@@ -201,7 +338,10 @@ sub _item ($s, $slot, $in_slot, @pads) {
     if ($t <= 0x0f) { $$slot = $t; return }
     if ($t <= 0x1f) { $$slot = $t - 32; return }
     if ($t == VARINT) { $$slot = $r->varint; return }
-    if ($t == ZIGZAG) { $$slot = $r->zigzag; return }
+    if ($t == ZIGZAG) {
+        $$slot = $perl || $s->{plain} ? $r->zigzag : Steriol::Sint->new($r->zigzag);
+        return;
+    }
     if ($t == NEG_VARINT) {
         my $m = $r->varint;
         $r->fail('NEG_VARINT of 0', $at) if !ref $m && $m == 0;
@@ -224,7 +364,6 @@ sub _item ($s, $slot, $in_slot, @pads) {
     }
     if ($t == NO)  { $$slot = !!0; return }
     if ($t == YES) { $$slot = !!1; return }
-    if ($t == RATIONAL) { $$slot = _rational($s, $at); return }
     if ($t == ARRAY || $t == HASH) {
         $r->fail("$PERL_TAG_NAME[$t] not after REFN", $at) if $perl;
         $$slot = $t == ARRAY ? _array($s, $r->count('array count', $r->remaining), $at, undef)
@@ -233,9 +372,6 @@ sub _item ($s, $slot, $in_slot, @pads) {
     }
     if ($t >= ARRAYREF_0 && $t < HASHREF_0) { $$slot = _array($s, $t - ARRAYREF_0, $at, undef); return }
     if ($t >= HASHREF_0 && $t < SHORT_BINARY_0) { $$slot = _hash($s, $t - HASHREF_0, $at, undef); return }
-    if ($t == SWITCH) {
-        $r->fail('SWITCH is reserved: no page defines its form yet', $at);
-    }
     if ($t == EXTEND) {
         $r->fail('no extended tags are defined on the rud1 page', $at) unless $perl;
         my $id = $r->byte;
@@ -298,6 +434,10 @@ sub _item ($s, $slot, $in_slot, @pads) {
         $r->fail("the frozen data of class '$class' is not an array reference", $at)
             unless ref $args eq 'ARRAY';
         if ($s->{o}{no_bless_objects}) { $$slot = $args }
+        elsif ($s->{o}{no_thaw_objects}) {
+            push @$args, $class;
+            $$slot = bless $args, 'Steriol::Decoder::THAW_args';
+        }
         else {
             $r->fail("class '$class' has no THAW method", $at) unless $class->can('THAW');
             my $v = eval { $class->THAW('Steriol', @$args) };
@@ -501,6 +641,7 @@ sub _show ($k) {
 
 sub _rational ($s, $at) {
     my $r = $s->{r};
+    local $s->{plain} = 1;
     my ($n, $d);
     my $nt = $r->peek & 0x7f;
     $r->fail('the numerator of a RATIONAL is not an integer', $r->pos) unless _int_tag($nt) && !($r->peek & TRACK_FLAG);
@@ -568,6 +709,8 @@ sub _child ($s, $what) {
 
 sub _rud1_item ($s, $t, $at, $slot) {
     my $r = $s->{r};
+    if ($t == R_RATIONAL) { $$slot = _rational($s, $at); return }
+    if ($t == R_SPAN) { $r->fail('SPAN outside a compressed-spans (mode 1) document', $at) }
     if ($t == R_POS_INF) { $$slot = 9**9**9;  return }
     if ($t == R_NEG_INF) { $$slot = -9**9**9; return }
     if ($t == R_EXACT) {
@@ -575,11 +718,12 @@ sub _rud1_item ($s, $t, $at, $slot) {
         my $o  = (!ref $op && $Steriol::Exact::OP_BY_ID{$op}) || $r->fail("unknown EXACT operation id $op", $at);
         my $n  = $r->count('EXACT argument count', $r->remaining);
         my @args;
+        local $s->{plain} = 1;
         $r->enter($at);
         for my $i (1 .. $n) {
             my ($v, $k, $aat) = _child($s, 'argument');
             $r->fail("argument $i of $o->{name} is $RUD1_TAG_NAME[$k], not an integer, RATIONAL or EXACT", $aat)
-                unless _int_tag($k) || $k == RATIONAL || $k == R_EXACT;
+                unless _int_tag($k) || $k == R_RATIONAL || $k == R_EXACT;
             push @args, $v;
         }
         $r->leave;
@@ -597,8 +741,8 @@ sub _rud1_item ($s, $t, $at, $slot) {
         $r->enter($at);
         my ($v, $k) = _child($s, 'value');
         $r->leave;
-        if ($name eq 'f64' && (_int_tag($k) || $k == RATIONAL)) {
-            my $x = _double_of_exact($v);
+        if ($name eq 'f64' && (_int_tag($k) || $k == R_RATIONAL)) {
+            my $x = _double_of_exact(ref $v eq 'Steriol::Sint' ? $v->value : $v);
             if (defined $x) { $$slot = $x; return }
         }
         $$slot = Steriol::Typed->new($name, $v);

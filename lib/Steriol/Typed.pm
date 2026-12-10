@@ -56,7 +56,7 @@ The value, any Steriol value.
 
 =head1 SEE ALSO
 
-L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (0x01)">, L<rud1|https://rud1-lang.org>.
+L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">, L<rud1|https://rud1-lang.org>.
 
 =head1 AUTHOR
 

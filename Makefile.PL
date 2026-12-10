@@ -1,7 +1,44 @@
 use v5.36;
+use Config;
 use ExtUtils::MakeMaker;
 
+# The XS backend is built when a C compiler works, unless STERIOL_PP is
+# set; without it the pure-Perl backend does everything.
+my $xs = !$ENV{STERIOL_PP} && eval {
+    require ExtUtils::CBuilder;
+    ExtUtils::CBuilder->new(quiet => 1)->have_compiler;
+};
+my %xs;
+if ($xs) {
+    my $threads = $Config{i_pthread} || $Config{usethreads} || $^O eq 'darwin' || $^O eq 'linux'
+        || $^O =~ /bsd/i;
+    $threads = 0 if $ENV{STERIOL_NO_THREADS} || $^O eq 'MSWin32';
+    %xs = (
+        XSMULTI => 1,
+        DEFINE  => $threads ? '' : '-DSTERIOL_NO_THREADS',
+        LIBS    => [ $threads && $^O ne 'darwin' ? '-lpthread' : '' ],
+        OPTIMIZE => $ENV{STERIOL_OPTIMIZE} // '-O2',
+        INC      => '-Isrc',
+        depend   => { 'lib/Steriol/XS$(OBJ_EXT)' => 'src/steriol_core.h' },
+    );
+    print "Building the XS backend", ($threads ? ' with worker threads' : ''), ".\n";
+}
+else {
+    # no compiler: leave XS.xs and Steriol::XS out of the build
+    require File::Find;
+    my @pm;
+    File::Find::find({ no_chdir => 1, wanted => sub { push @pm, $_ if /\.(?:pm|pod)\z/ } }, 'lib');
+    %xs = (
+        XS => {},
+        C  => [],
+        H  => [],
+        PM => { map { ($_ => '$(INST_LIB)/' . s{\Alib/}{}r) } grep { !m{/XS\.pm\z} } @pm },
+    );
+    print "No C compiler: the pure-Perl backend only.\n";
+}
+
 WriteMakefile(
+    %xs,
     NAME             => 'Steriol',
     AUTHOR           => 'Ruud H.G. van Tol <druid62@isolution.nl>',
     VERSION_FROM     => 'lib/Steriol.pm',

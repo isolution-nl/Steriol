@@ -49,6 +49,8 @@ sub _document ($d) {
     $r->fail('this dumper reads raw Steriol 1 documents only', 4) unless $vt == PROTOCOL_VERSION;
     my $page = $d->{page} = $r->byte;
     _line($d, 5, 0, sprintf('PAGE 0x%02x %s', $page, page_name($page)));
+    $r->fail(sprintf('this dumper reads page bytes 0x00 and 0x04, not 0x%02x', $page), 5)
+        if $page & PAGE_BITS && ($page & ~PAGE_BITS) <= PAGE_RUD1;
     my $at   = $r->pos;
     my $slen = $r->count('header suffix size', $r->remaining);
     _line($d, $at, 0, "HEADER-SUFFIX-SIZE $slen");
@@ -147,8 +149,8 @@ sub _item ($d, $depth) {
     }
     elsif ($t >= ARRAYREF_0 && $t < HASHREF_0) { @kids = $t - ARRAYREF_0 }
     elsif ($t >= HASHREF_0 && $t < SHORT_BINARY_0) { @kids = 2 * ($t - HASHREF_0) }
-    elsif ($t == RATIONAL) { @kids = 2 }
-    elsif ($t == SWITCH) { $r->fail('SWITCH is reserved', $at) }
+    elsif (!$perl && $t == R_RATIONAL) { @kids = 2 }
+    elsif (!$perl && $t == R_SPAN) { $r->fail('SPAN outside a compressed-spans (mode 1) document', $at) }
     elsif ($t == EXTEND) {
         my $id = $r->byte;
         if ($perl && ($id == EXT_VSTRING_BINARY || $id == EXT_VSTRING_UTF8)) {

@@ -38,14 +38,18 @@ same license.
 
 Steriol is a binary format for structured data. A Steriol document holds
 one value, the root, plus an optional header value. Every document is
-written for one I<plugin>, which the header names by a one-byte I<page>
-offset: page 0x00 is Perl, page 0x01 is rud1 (L<https://rud1-lang.org>).
-A page defines the meaning of every type byte in the document; plugins
-never mix within one document.
+written for one I<plugin>, which the header names in its I<page byte>:
+the plugin id (0 to 63) shifted left by 2, plus two bits that belong to
+the plugin. Plugin 0 is Perl (page byte 0x00), plugin 1 is rud1 (page
+byte 0x04; L<https://rud1-lang.org>). A plugin's page defines the meaning
+of every type byte in the document; plugins never mix within one
+document.
 
 The core, common to every page, is small: the header, the varints, and
-the registry of pages. The two built-in pages share most of their tags,
+the registry of plugins. The two built-in pages share most of their tags,
 at the values Sereal gives them, and differ where Perl and rud1 differ.
+The Perl page claims nothing beyond Sereal's own tags, so that it can
+follow Sereal wherever Sereal goes.
 
 The key words "must", "must not", "should" and "may" are used as in RFC
 2119.
@@ -82,8 +86,12 @@ names the type.
 
 =item PAGE
 
-One byte: the plugin the document is written for. See L</"PAGES AND THE
-REGISTRY">. A decoder must reject a document whose page it does not know.
+One byte, the I<page byte>: the plugin the document is written for, as
+C<< plugin_id << 2 | bits >>. The plugin id (the high six bits, 0 to 63)
+names the plugin; see L</"PAGES AND THE REGISTRY">. The two low bits
+belong to the plugin: each plugin defines them, and the core gives them
+no meaning. A decoder must reject a document whose plugin it does not
+know, and a document whose two bits its plugin does not define.
 
 =item HEADER-SUFFIX-SIZE
 
@@ -143,9 +151,8 @@ references, so on the rud1 page the track flag must not be set.
 
 =head2 The shared tags
 
-These tags have the same values and meanings on every built-in page, the
-values Sereal gives them (RATIONAL and SWITCH, new in Steriol, take the
-two slots Sereal reserves):
+These tags have the same values and meanings on both built-in pages, the
+values Sereal gives them:
 
     POS_0 .. POS_15         0x00 .. 0x0F   the integers 0 to 15
     NEG_16 .. NEG_1         0x10 .. 0x1F   the integers -16 to -1
@@ -164,8 +171,6 @@ two slots Sereal reserves):
     COPY                    0x2F           <OFFSET-VARINT>: a copy of an earlier string
     NO                      0x34           false
     YES                     0x35           true
-    RATIONAL                0x36           <INTEGER-ITEM> <UNSIGNED-INTEGER-ITEM>
-    SWITCH                  0x37           reserved: a move to another page of the same plugin
     FLOAT_128               0x38           <IEEE binary128, little endian>
     NEG_VARINT              0x3C           <VARINT>: minus the varint, which is at least 1
     PACKET_START            0x3D           reserved: the first byte of the magic
@@ -175,8 +180,9 @@ two slots Sereal reserves):
     HASHREF_0 .. _15        0x50 .. 0x5F   [<KEY> <ITEM>]...: a hash of 0 to 15 pairs
     SHORT_BINARY_0 .. _31   0x60 .. 0x7F   <BYTES>: 0 to 31 bytes
 
-The tags 0x24, 0x2C, 0x2D, 0x30 to 0x33 and 0x39 to 0x3B are page
-specific.
+The tags 0x24, 0x2C, 0x2D, 0x30 to 0x33, 0x36, 0x37 and 0x39 to 0x3B are
+page specific. On the Perl page 0x36 and 0x37 are reserved, as in Sereal
+(RESERVED_0 and RESERVED_1).
 
 =head2 Integers
 
@@ -186,13 +192,6 @@ NEG_VARINT carries the magnitude, which must not be 0; it reaches
 C<-2**64> and beyond without a sign bit. An encoder should use the
 shortest form: POS_n or NEG_n when the value is in -16..15, else VARINT
 or NEG_VARINT. A decoder must accept every form.
-
-=head2 Rationals
-
-RATIONAL is followed by two integer items, the numerator (any integer tag)
-and the denominator (POS_n or VARINT). The denominator must be at least 2
-and the fraction must be in lowest terms; anything else is an error. An
-integer is never written as a RATIONAL.
 
 =head2 Floats
 
@@ -226,24 +225,29 @@ What an array or a hash I<is> differs per page: see the pages below.
 
 =head1 PAGES AND THE REGISTRY
 
-    0x00        perl    Perl data, Sereal-style
-    0x01        rud1    the values of the rud1 language
-    0x02..0xFF          unassigned
+There are 64 plugins, by id:
 
-Each page defines its whole set of types: the meaning of all 128 type
-values and of its EXTEND ids. A third-party plugin is given one or more
-unassigned offsets in this registry. A plugin that needs more types than
-one page holds takes more than one offset; the SWITCH item, reserved at
-0x37 on every page, will move a document from one page of a plugin to
-another. Its form is left open until a plugin first needs it; until
-then a decoder must reject it.
+    id      page byte    name
+    0       0x00..0x03   perl    Perl data, Sereal-style
+    1       0x04..0x07   rud1    the values of the rud1 language
+    2..63   0x08..0xFF           unassigned: third-party plugins
+
+Each plugin defines its whole page: the meaning of all 128 type values,
+of its EXTEND ids and of the two low bits of its page byte. A third-party
+plugin is given an unassigned id in this registry.
+
+The Perl plugin owns the page bytes 0x00 to 0x03: its two bits are the
+Perl plugin's flags, free for whatever the Perl plugin needs. None is
+defined yet, so a Perl document's page byte is 0x00, and a decoder must
+reject 0x01 to 0x03 until the Perl plugin defines them. The rud1 plugin
+uses them as a I<mode>: see L</"THE RUD1 PAGE (plugin 1)">.
 
 =head2 Registry of the built-in pages
 
-Every type of a page has a 16-bit id, C<< page << 8 | type >>. The track
-flag is not part of the id.
+Every type of a page has a 16-bit id, C<< plugin_id << 8 | type >>. The
+track flag is not part of the id.
 
-    type Perl page (0x00)          rud1 page (0x01)
+    type Perl page (plugin 0)      rud1 page (plugin 1)
     ---- ------------------------  ------------------------
     00   POS_0            0x0000   POS_0            0x0100
      ..  POS_n            0x000n   POS_n            0x010n
@@ -273,8 +277,8 @@ flag is not part of the id.
     33   OBJECTV_FREEZE   0x0033   NEG_INF          0x0133
     34   NO               0x0034   NO               0x0134
     35   YES              0x0035   YES              0x0135
-    36   RATIONAL         0x0036   RATIONAL         0x0136
-    37   SWITCH           0x0037   SWITCH           0x0137
+    36   reserved         0x0036   RATIONAL         0x0136
+    37   reserved         0x0037   SPAN             0x0137
     38   FLOAT_128        0x0038   FLOAT_128        0x0138
     39   CANONICAL_UNDEF  0x0039   reserved         0x0139
     3a   FALSE            0x003a   reserved         0x013a
@@ -297,7 +301,7 @@ Extended ids (after EXTEND): on the Perl page 0x01 DECLARE, 0x26
 VSTRING_BINARY, 0x27 VSTRING_UTF8, 0xFF UNDEF_DEADLY; on the rud1 page
 none.
 
-=head1 THE PERL PAGE (0x00)
+=head1 THE PERL PAGE (plugin 0)
 
 The Perl page carries Perl data as it is, with Sereal's model of
 references.
@@ -394,11 +398,12 @@ as undef.
 An integer scalar (IV or UV) is written as an integer item; a number held
 only as a float (NV) as DOUBLE; a string with Perl's UTF-8 flag as
 STR_UTF8, any other string as BINARY; the builtin booleans as YES and NO.
-A Math::BigInt is an integer item of any size, a Math::BigRat a RATIONAL
-(or an integer item when its denominator is 1). Integers that do not fit
-a native integer decode as Math::BigInt.
+A Math::BigInt is an integer item of any size; integers that do not fit
+a native integer decode as Math::BigInt. Every other class, Math::BigRat
+included, travels as a Perl object (OBJECT, or OBJECT_FREEZE when the
+class has FREEZE and THAW).
 
-=head1 THE RUD1 PAGE (0x01)
+=head1 THE RUD1 PAGE (plugin 1)
 
 The rud1 page carries values of the rud1 language. rud1 is
 value-semantic: values have no identity, and nothing in a value refers to
@@ -407,12 +412,38 @@ ALIAS are not used, the track flag must not be set, and a value that
 occurs twice is written twice. COPY is kept, as a pure abbreviation of an
 earlier string. EXTEND has no ids on this page.
 
+The two low bits of the page byte are the I<mode>:
+
+    0   plain: the page byte is 0x04
+    1   compressed spans (0x05): see SPAN below
+    2   reserved (0x06): a decoder must reject it
+    3   reserved (0x07): a decoder must reject it
+
 =over 4
 
-=item Integers and rationals
+=item Integers
 
 The shared integer tags carry rud1's integers (C<int>, C<uint> and
-C<sint> alike: the tag gives the sign); RATIONAL carries its rationals.
+C<sint> alike: the tag gives the sign). VARINT, POS_n, NEG_n and
+NEG_VARINT are C<int>s; ZIGZAG is a C<sint>, whatever its value.
+
+=item RATIONAL 0x36
+
+    RATIONAL <INTEGER-ITEM> <UNSIGNED-INTEGER-ITEM>
+
+rud1's rationals: the numerator (any integer tag) and the denominator
+(POS_n or VARINT). The denominator must be at least 2 and the fraction
+must be in lowest terms; anything else is an error. An integer is never
+written as a RATIONAL.
+
+=item SPAN 0x37
+
+    SPAN <METHOD-VARINT> <LENGTH-UNCOMPRESSED-VARINT> <LENGTH-COMPRESSED-VARINT> <BYTES>
+
+Only in mode 1. The bytes hold consecutive items of the current
+container, compressed by the method; offsets count in the uncompressed
+document. This form is not confirmed yet: a decoder must reject mode 1,
+and a SPAN in a mode 0 document.
 
 =item POS_INF 0x32, NEG_INF 0x33
 
@@ -495,11 +526,10 @@ Ids 14 and up are unassigned; a decoder must reject an unknown id.
 
 =head1 THIRD-PARTY PAGES
 
-A registered page defines all of its types and its body format freely
-within the document frame: the header, the varint encodings and the
-page byte are fixed by the core. Its body must fill the rest of the
-document. Every page must reserve one of its type ids for SWITCH (the
-built-in pages reserve 0x37), and its type bytes should keep the 7-bit
+A registered plugin defines all of its types, its body format and the two
+low bits of its page byte freely within the document frame: the header,
+the varint encodings and the plugin id are fixed by the core. Its body
+must fill the rest of the document. Its type bytes should keep the 7-bit
 type plus track flag layout.
 
 =head1 SECURITY
@@ -507,7 +537,8 @@ type plus track flag layout.
 A decoder must treat every document as hostile. It must check every
 length and count against the bytes left before using it, check every
 offset before following it, limit nesting depth, and reject anything this
-document does not define: unknown pages, types, ids and reserved bits,
+document does not define: unknown plugins, page bits, types, ids and
+reserved bits,
 overlong varints, invalid UTF-8, duplicate hash keys, and trailing bytes.
 A decoder that calls code (THAW) or compiles patterns (REGEXP) should let
 the user refuse objects.
@@ -529,20 +560,23 @@ The protocol version is 1, its own numbering.
 
 =item 3.
 
-The header has a PAGE byte after VERSION-TYPE, naming the plugin; a
-registry of pages is added, with page 0x00 Perl and page 0x01 rud1.
+The header has a PAGE byte after VERSION-TYPE: a plugin id (high six
+bits) and two bits the plugin defines. A registry of 64 plugins is added,
+with plugin 0 Perl (page bytes 0x00 to 0x03, no flags defined yet) and plugin 1 rud1 (0x04 to 0x07).
 Plugins never mix within a document.
 
 =item 4.
 
-The meaning of type bytes is per page. The shared tags keep Sereal's
-values; the rud1 page gives the Perl-only slots (0x2C, 0x2D, 0x30 to 0x33)
-to EXACT, TYPED, STATE, PACKED, POS_INF and NEG_INF.
+The meaning of type bytes is per page. The Perl page keeps Sereal's tags
+and adds none: 0x36 and 0x37 stay reserved there. The rud1 page gives the
+Perl-only slots (0x2C, 0x2D, 0x30 to 0x33) to EXACT, TYPED, STATE,
+PACKED, POS_INF and NEG_INF, and Sereal's RESERVED_0 and RESERVED_1 (0x36,
+0x37) to RATIONAL and SPAN.
 
 =item 5.
 
-RATIONAL is added at 0x36, and SWITCH reserved at 0x37: Sereal's
-RESERVED_0 and RESERVED_1.
+A Math::BigInt of any size is an integer item; a Math::BigRat is an
+object like any other class.
 
 =item 6.
 

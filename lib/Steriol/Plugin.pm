@@ -12,8 +12,15 @@ my (%BY_OFFSET, %BY_NAME);
 
 sub register ($class, %arg) {
     my $offset = delete $arg{offset};
-    Carp::croak('Steriol::Plugin: offset is a page from 0x02 to 0xFF')
-        unless defined $offset && $offset =~ /\A[0-9]+\z/ && $offset >= 2 && $offset <= 0xff;
+    my $id     = delete $arg{id};
+    Carp::croak(q(Steriol::Plugin: give the page by offset or by id, not both)) if defined $offset && defined $id;
+    if (defined $id) {
+        Carp::croak(q(Steriol::Plugin: id is a plugin id from 2 to 63))
+            unless $id =~ /\A[0-9]+\z/ && $id >= 2 && $id <= 63;
+        $offset = $id << 2;
+    }
+    Carp::croak(q(Steriol::Plugin: offset is a page byte from 0x08 to 0xFC, a multiple of 4 (plugin id << 2)))
+        unless defined $offset && $offset =~ /\A[0-9]+\z/ && $offset >= 8 && $offset <= 0xfc && !($offset & 3);
     Carp::croak(sprintf('Steriol::Plugin: page 0x%02x is taken by %s', $offset, $BY_OFFSET{$offset}{name}))
         if $BY_OFFSET{$offset};
     my $name = delete $arg{name};
@@ -43,9 +50,11 @@ sub unregister ($class, $which) {
 
 sub by_offset ($class, $offset) { $BY_OFFSET{$offset} }
 sub by_name   ($class, $name)   { $BY_NAME{$name} }
+sub by_id     ($class, $id)     { $BY_OFFSET{ $id << 2 } }
 sub plugins   ($class)          { map { $BY_OFFSET{$_} } sort { $a <=> $b } keys %BY_OFFSET }
 
 sub offset ($self) { $self->{offset} }
+sub id     ($self) { $self->{offset} >> 2 }
 sub name   ($self) { $self->{name} }
 
 sub encode_body ($self, $writer, $value) { $self->{encode}->($writer, $value); return }
@@ -66,7 +75,7 @@ Steriol::Plugin - register a page of your own: a whole type set with its codec
     use Steriol::Plugin;
 
     Steriol::Plugin->register(
-        offset => 0xF0,
+        offset => 0xF0,              # plugin id 60
         name   => 'geo',
         encode => \&geo_encode,      # ($writer, $value)
         decode => \&geo_decode,      # ($reader) -> $value
@@ -77,9 +86,12 @@ Steriol::Plugin - register a page of your own: a whole type set with its codec
 
 =head1 DESCRIPTION
 
-A Steriol document names one plugin in its header, by its page offset, and
-every type byte in it belongs to that page (L<Steriol::Spec/"PAGES AND THE REGISTRY">). Steriol defines page 0x00, Perl, and page 0x01, rud1. The
-pages 0x02 to 0xFF are unassigned: a third party can define a page of its
+A Steriol document names one plugin in its header, by its page byte (the
+plugin id shifted left by 2; the two low bits are reserved flags), and
+every type byte in it belongs to that page
+(L<Steriol::Spec/"PAGES AND THE REGISTRY">). Steriol defines plugin 0,
+Perl (page 0x00), and plugin 1, rud1 (page 0x04). The plugins 2 to 63,
+pages 0x08 to 0xFC, are unassigned: a third party can define a page of its
 own, with its whole type set, containers included. Steriol then fixes only
 the header and the varints; everything after the header is the page's.
 
@@ -89,10 +101,11 @@ document through a L<Steriol::Writer>; the decode handler reads it through
 a L<Steriol::Reader> and returns the value. The decoder checks that the
 handler read the body to its last byte.
 
-An offset used by others should be registered with the Steriol registry
-(L<Steriol::Spec/"PAGES AND THE REGISTRY">), so that two pages never share one. A
-page that needs more than about 255 type ids reserves more offsets; it
-moves between them with its switch item (L<Steriol::Spec/"PAGES AND THE REGISTRY">).
+A plugin id used by others should be registered with the Steriol
+registry (L<Steriol::Spec/"PAGES AND THE REGISTRY">), so that two plugins
+never share one. The two low bits of the page byte belong to the plugin:
+its encode handler may set them with C<< $writer->page_bits >>, and its
+decode handler reads them with C<< $reader->page_bits >>.
 
 =head2 A worked example
 
@@ -101,7 +114,6 @@ integers. Its type set, one byte each:
 
     0x01  POINT   <ZIGZAG x> <ZIGZAG y>
     0x02  LIST    <COUNT-VARINT> <ITEM> ...
-    0x03  SWITCH  reserved, as every page reserves one id for it
 
 The Perl side, with a class C<Geo::Point>:
 
@@ -161,14 +173,15 @@ C<max_recursion_depth>.
     Steriol::Plugin->register(offset => $page, name => $name,
                               encode => \&encode, decode => \&decode);
 
-C<offset> is from 0x02 to 0xFF, C<name> is lowercase letters, digits and
+C<offset> is the page byte, 0x08 to 0xFC and a multiple of 4: the plugin id
+(2 to 63) shifted left by 2. C<< id => $id >> may be given instead. C<name> is lowercase letters, digits and
 underscores. Croaks when either is taken. Returns the plugin.
 
 =head2 unregister
 
     Steriol::Plugin->unregister('geo');    # or by offset
 
-=head2 by_offset, by_name
+=head2 by_offset, by_id, by_name
 
 Look a plugin up; undef when there is none.
 
@@ -180,7 +193,11 @@ All registered plugins, ordered by offset.
 
 =head2 offset
 
-The page offset, 0x02 to 0xFF.
+The page byte, 0x08 to 0xFC.
+
+=head2 id
+
+The plugin id, 2 to 63: the page byte shifted right by 2.
 
 =head2 name
 

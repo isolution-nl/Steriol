@@ -3,19 +3,24 @@ lib/Steriol.pm
 lib/Steriol/Bytes.pm
 lib/Steriol/Decoder.pm
 lib/Steriol/Decoder/PP.pm
+lib/Steriol/Decoder/XS.pm
 lib/Steriol/Dump.pm
 lib/Steriol/Encoder.pm
 lib/Steriol/Encoder/PP.pm
+lib/Steriol/Encoder/XS.pm
 lib/Steriol/Exact.pm
 lib/Steriol/Hash/Ordered.pm
 lib/Steriol/Packed.pm
 lib/Steriol/Plugin.pm
 lib/Steriol/Reader.pm
 lib/Steriol/Registry.pm
+lib/Steriol/Sint.pm
 lib/Steriol/Spec.pod
 lib/Steriol/State.pm
 lib/Steriol/Typed.pm
 lib/Steriol/Writer.pm
+lib/Steriol/XS.pm
+lib/Steriol/XS.xs
 LICENSE
 LICENSE.Sereal-specification
 maint/make_golden.pl
@@ -25,6 +30,7 @@ MANIFEST			This list of files
 MANIFEST.SKIP
 README.md
 script/steriol_dump
+src/steriol_core.h
 t/00-load.t
 t/01-golden.t
 t/02-perl.t
@@ -37,6 +43,8 @@ t/08-fuzz.t
 t/09-dump.t
 t/10-backend.t
 t/11-varint.t
+t/12-options.t
+t/13-xs.t
 t/data/perl_alias.hex
 t/data/perl_array_16.hex
 t/data/perl_bigint.hex
@@ -57,7 +65,6 @@ t/data/perl_nested.hex
 t/data/perl_object.hex
 t/data/perl_objectv.hex
 t/data/perl_pos_small.hex
-t/data/perl_rational.hex
 t/data/perl_refs.hex
 t/data/perl_regexp.hex
 t/data/perl_shared.hex
@@ -75,6 +82,7 @@ t/data/rud1_packed.hex
 t/data/rud1_rational.hex
 t/data/rud1_record.hex
 t/data/rud1_record_plain.hex
+t/data/rud1_sint.hex
 t/data/rud1_state.hex
 t/data/rud1_str_bytes.hex
 t/data/rud1_typed.hex
@@ -85,3 +93,4 @@ xt/bench.pl
 xt/pod-coverage.t
 xt/pod.t
 xt/readme.t
+xt/sereal_suite.t

@@ -62,7 +62,7 @@ Its length in bytes.
 
 =head1 SEE ALSO
 
-L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (0x01)">.
+L<Steriol>, L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">.
 
 =head1 AUTHOR
 

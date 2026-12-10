@@ -43,7 +43,7 @@ sub geo_decode ($r) {
 
 my $doc0 = "=\xF3tl\x01\xf0\x00\x01\x00\x00";
 eval { Steriol::Decoder->new->decode($doc0) };
-like($@, qr/\ASteriol: unknown plugin page 0xf0 at byte offset 5/, 'an unregistered page is refused');
+like($@, qr/\ASteriol: unknown plugin 60 \(page byte 0xf0\) at byte offset 5/, 'an unregistered page is refused');
 eval { Steriol::Encoder->new({ plugin => 'geo' }) };
 like($@, qr/\ASteriol: unknown plugin 'geo'/, 'an unknown plugin name is refused');
 
@@ -56,8 +56,12 @@ is(Steriol::Plugin->by_name('geo'), $p, 'by_name');
 is(Steriol::Plugin->by_offset(0xF0), $p, 'by_offset');
 is_deeply([ map { $_->name } Steriol::Plugin->plugins ], ['geo'], 'plugins');
 is(page_name(0xF0), 'geo', 'page_name knows it');
-is(page_name(0x01), 'rud1', 'page_name of rud1');
-is(page_name(0x33), 'unassigned 0x33', 'page_name of a free page');
+is(page_name(0x04), 'rud1', 'page_name of rud1');
+is(page_name(0x34), 'unassigned 0x34', 'page_name of a free page');
+is(page_name(0x33), 'unassigned 0x30 (bits 3)', 'page_name of a byte with bits');
+is(page_name(0x05), 'rud1 (mode 1)', 'page_name of a rud1 mode');
+is($p->id, 60, 'plugin id');
+is(Steriol::Plugin->by_id(60), $p, 'by_id');
 
 my $enc = Steriol::Encoder->new({ plugin => 'geo' });
 is($enc->page, 0xF0, 'encoder page');
@@ -82,26 +86,40 @@ eval { Steriol::Decoder->new->decode("=\xF3tl\x01\xf0\x00\x07") };
 like($@, qr/\ASteriol: unknown geo tag 0x07 at byte offset 7/, 'plugin errors carry the offset');
 
 my @bad = (
-    [ [ offset => 1,    name => 'x' ],   qr/offset is a page from 0x02 to 0xFF/ ],
-    [ [ offset => 256,  name => 'x' ],   qr/offset is a page from 0x02 to 0xFF/ ],
+    [ [ offset => 1,    name => 'x' ],   qr/offset is a page byte from 0x08 to 0xFC, a multiple of 4/ ],
+    [ [ offset => 256,  name => 'x' ],   qr/offset is a page byte from 0x08 to 0xFC, a multiple of 4/ ],
+    [ [ offset => 0xF1, name => 'x' ],   qr/offset is a page byte from 0x08 to 0xFC, a multiple of 4/ ],
+    [ [ offset => 4,    name => 'x' ],   qr/offset is a page byte from 0x08 to 0xFC, a multiple of 4/ ],
+    [ [ id => 1,        name => 'x' ],   qr/id is a plugin id from 2 to 63/ ],
     [ [ offset => 0xF0, name => 'x' ],   qr/page 0xf0 is taken by geo/ ],
-    [ [ offset => 0xF1, name => 'geo' ], qr/name 'geo' is taken/ ],
-    [ [ offset => 0xF1, name => 'rud1' ], qr/name 'rud1' is taken/ ],
-    [ [ offset => 0xF1, name => 'Geo' ], qr/name is lowercase letters/ ],
-    [ [ offset => 0xF1, name => 'x', encode => 1 ], qr/encode is a code ref/ ],
+    [ [ offset => 0xF4, name => 'geo' ], qr/name 'geo' is taken/ ],
+    [ [ offset => 0xF4, name => 'rud1' ], qr/name 'rud1' is taken/ ],
+    [ [ offset => 0xF4, name => 'Geo' ], qr/name is lowercase letters/ ],
+    [ [ offset => 0xF4, name => 'x', encode => 1 ], qr/encode is a code ref/ ],
 );
 for my $b (@bad) {
     my %a = (encode => sub {}, decode => sub {}, @{ $b->[0] });
     eval { Steriol::Plugin->register(%a) };
     like($@, qr/\ASteriol::Plugin: $b->[1]/, "register refuses: $b->[1]");
 }
-eval { Steriol::Plugin->register(offset => 0xF1, name => 'x', encode => sub {}, decode => sub {}, colour => 1) };
+eval { Steriol::Plugin->register(offset => 0xF4, name => 'x', encode => sub {}, decode => sub {}, colour => 1) };
 like($@, qr/unknown argument colour/, 'unknown argument');
 Steriol::Plugin->unregister('x') if Steriol::Plugin->by_name('x');
 
 Steriol::Plugin->unregister('geo');
 ok(!Steriol::Plugin->by_offset(0xF0), 'unregistered');
 eval { Steriol::Decoder->new->decode($doc) };
-like($@, qr/unknown plugin page 0xf0/, 'its documents are refused again');
+like($@, qr/unknown plugin 60 \(page byte 0xf0\)/, 'its documents are refused again');
+
+# The two low bits of the page byte belong to the plugin.
+Steriol::Plugin->register(id => 56, name => 'bits',
+    encode => sub ($w, $v) { $w->page_bits($v)->byte($v) },
+    decode => sub ($r) { [ $r->page_bits, $r->byte ] });
+is(Steriol::Plugin->by_name('bits')->offset, 0xE0, 'register by id');
+my $bdoc = Steriol::Encoder->new({ plugin => 'bits' })->encode(2);
+is(unpack('H*', $bdoc), '3df3746c01e20002', 'the plugin sets its bits in the page byte');
+is_deeply(Steriol::Decoder->new->decode($bdoc), [ 2, 2 ], 'and reads them back');
+is_deeply(Steriol::Decoder->new->decode("=\xF3tl\x01\xe3\x00\x03"), [ 3, 3 ], 'any bits are the plugin\'s');
+Steriol::Plugin->unregister('bits');
 
 done_testing;

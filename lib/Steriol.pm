@@ -62,11 +62,11 @@ document names its page in the header:
 
 =over 4
 
-=item * the Perl page (0x00), for Perl data as it is: numbers, strings,
+=item * the Perl page (plugin 0, page byte 0x00), for Perl data as it is: numbers, strings,
 booleans, references, shared and cyclic structure, weak references,
 aliases, blessed objects with FREEZE/THAW hooks, regexps and v-strings;
 
-=item * the rud1 page (0x01), for the values of the rud1 programming
+=item * the rud1 page (plugin 1, page byte 0x04), for the values of the rud1 programming
 language: integers of any size, rationals, exact numbers as expression
 trees, infinities, typed values, states, strings, bytes, lists, ordered
 records and packed arrays.
@@ -74,8 +74,8 @@ records and packed arrays.
 =back
 
 Numbers travel exactly. An integer of any size is a varint, so a
-Math::BigInt beyond 64 bits keeps every digit; a Math::BigRat is a
-RATIONAL in lowest terms; a Perl float is an IEEE double. Text is strict
+Math::BigInt beyond 64 bits keeps every digit; on the rud1 page a
+Math::BigRat is a RATIONAL in lowest terms; a Perl float is an IEEE double. Text is strict
 UTF-8 both ways: strings with the UTF-8 flag are written as text and must
 be valid Unicode scalar values (no surrogates, nothing above U+10FFFF);
 other strings are binary. The decoder checks every length against the
@@ -84,9 +84,9 @@ duplicate hash keys, trailing bytes and dangling offsets, and croaks with
 C<Steriol: > and the byte offset of the problem. Nothing is dropped
 silently: a value Steriol cannot write is an error, not a gap.
 
-The format is specified in L<Steriol::Spec>. The code in this distribution
-is the pure-Perl reference implementation; L<Steriol::Encoder> and
-L<Steriol::Decoder> will use a faster XS backend when one is installed.
+The format is specified in L<Steriol::Spec>. L<Steriol::Encoder> and
+L<Steriol::Decoder> use the XS backend when it was built, else the
+pure-Perl reference implementation; both give the same results.
 
 =head1 FUNCTIONS
 
@@ -121,8 +121,10 @@ integers when they fit, else as Math::BigInt.
 
 =item Rationals
 
-A Math::BigRat is written as a RATIONAL, or as an integer when its
-denominator is 1, and decodes as a Math::BigRat.
+On the Perl page a Math::BigRat is an object like any other class (the
+Perl page keeps to Sereal's tags). On the rud1 page it is written as a
+RATIONAL, or as an integer when its denominator is 1, and decodes as a
+Math::BigRat.
 
 =item Floats
 
@@ -157,7 +159,8 @@ error. Plain hashes become records with their keys sorted; hashes tied to
 L<Steriol::Hash::Ordered> keep their order. Perl strings are rud1 strings
 (C<str>); L<Steriol::Bytes> objects are C<bytes>. A Perl float becomes
 rud1's C<f64> typed value holding its exact rational, and decodes back to
-the same float. L<Steriol::Exact>, L<Steriol::Typed>, L<Steriol::State>
+the same float. rud1's C<f64> has one zero: a Perl C<-0.0> is written as 0, with a warning.
+L<Steriol::Exact>, L<Steriol::Typed>, L<Steriol::State>
 and L<Steriol::Packed> carry rud1's exact numbers, typed values, states
 and packed arrays. Anything else is refused with an error naming where it
 is in the data.
@@ -174,8 +177,8 @@ its licence. Thanks to Yves, Steffen and everyone who built Sereal.
 
 Steriol keeps Sereal's design for Perl data and adds: pages, so a
 document is written for one plugin (Perl, rud1 or a registered third
-party); integers of any size; exact rationals; strict UTF-8 in both
-directions; and the rud1 page's exact numbers, typed values, states and
+party); integers of any size; strict UTF-8 in both
+directions; and the rud1 page's rationals, exact numbers, typed values, states and
 packed arrays. It drops compression for now and is not compatible with
 Sereal: it has its own name and its own magic, C<=\xF3tl>.
 

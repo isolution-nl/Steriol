@@ -19,7 +19,6 @@ my @CASES = (
     [ perl_iv_min       => '-9223372036854775807 - 1' ],
     [ perl_bigint       => 'Math::BigInt->new("340282366920938463463374607431768211456")' ],
     [ perl_bigint_neg   => 'Math::BigInt->new("-18446744073709551616")' ],
-    [ perl_rational     => 'Math::BigRat->new("-7/3")' ],
     [ perl_double       => '0.5' ],
     [ perl_double_inf   => '-9**9**9' ],
     [ perl_binary       => '"abc"' ],
@@ -52,11 +51,13 @@ my @CASES = (
     [ rud1_record       => 'do { tie my %r, "Steriol::Hash::Ordered", zeta => 1, alpha => "a"; \%r }', { plugin => 'rud1' } ],
     [ rud1_record_plain => '{ b => 1, a => [ !!1, !!0, undef ] }', { plugin => 'rud1' } ],
     [ rud1_str_bytes    => '[ "abc", Steriol::Bytes->new("\x00\xff") ]', { plugin => 'rud1' } ],
+    [ rud1_sint         => '[ Steriol::Sint->new(5), Steriol::Sint->new(-3), Steriol::Sint->new(0), Steriol::Sint->new(Math::BigInt->new("-100000000000000000000")), 5, -3 ]', { plugin => 'rud1' } ],
 );
 
 require Math::BigInt; require Math::BigRat; require Scalar::Util;
 require Steriol::Exact; require Steriol::Typed; require Steriol::State;
 require Steriol::Packed; require Steriol::Bytes; require Steriol::Hash::Ordered;
+require Steriol::Sint;
 
 for my $case (@CASES) {
     my ($name, $expr, $opt) = @$case;

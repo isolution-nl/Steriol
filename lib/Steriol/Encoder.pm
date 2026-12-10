@@ -44,7 +44,7 @@ Steriol::Encoder - the Steriol encoder, object interface
 
 The object interface to the Steriol encoder. The option names are
 Sereal's where Sereal has the same option. The work is done by a backend:
-C<Steriol::Encoder::XS> when it is installed (a later release), else the
+C<Steriol::Encoder::XS> when it was built (a C compiler at install time), else the
 pure-Perl reference implementation L<Steriol::Encoder::PP>. Setting
 C<STERIOL_PP=1> in the environment before the module loads forces the
 pure-Perl backend. Both backends give the same results.
@@ -79,15 +79,16 @@ The class doing the work: C<Steriol::Encoder::PP> or C<Steriol::Encoder::XS>.
 
 =item C<plugin>
 
-The page the document is written on: C<perl> (0x00, the default), C<rud1>
-(0x01), or the name or offset of a page registered with L<Steriol::Plugin>.
+The plugin the document is written for: C<perl> (page byte 0x00, the
+default), C<rud1> (0x04), or the name, or the page byte, of a plugin
+registered with L<Steriol::Plugin>.
 On the rud1 page the encoder writes the Perl values that have a rud1 form
 and refuses the rest with an error naming the place in the data: see
 L<Steriol/"THE RUD1 PAGE">.
 
 =item C<croak_on_bless>
 
-Refuse blessed references (Math::BigInt, Math::BigRat and regexps, which
+Refuse blessed references (Math::BigInt and regexps, which
 are values, excepted).
 
 =item C<refuse_objects>
@@ -107,7 +108,7 @@ OBJECT_FREEZE. The decoder calls C<< Class->THAW("Steriol", @results) >>.
 
 =item C<max_recursion_depth>
 
-The deepest nesting written; default 10000.
+The deepest nesting written, in references followed (C<[[1]]> is 2 deep); default 10000.
 
 =item C<canonical>
 
