@@ -1,0 +1,11 @@
+.DS_Store
+/_*/
+/blib/
+/Makefile
+/Makefile.old
+/MYMETA.*
+/pm_to_blib
+/MANIFEST.bak
+/Steriol-*
+/cover_db/
+/nytprof*

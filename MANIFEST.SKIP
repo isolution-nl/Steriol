@@ -1,0 +1,19 @@
+# Version control and OS litter
+^\.git/
+^\.gitignore$
+\.DS_Store$
+^_
+~$
+\.bak$
+\.swp$
+# Build products
+^blib/
+^Makefile$
+^Makefile\.old$
+^MYMETA\.
+^pm_to_blib$
+^MANIFEST\.bak$
+^Steriol-[\d.]+(?:\.tar\.gz)?/?
+\.tar\.gz$
+^cover_db/
+^nytprof

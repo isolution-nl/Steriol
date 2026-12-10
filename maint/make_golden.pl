@@ -1,0 +1,76 @@
+#!/usr/bin/env perl
+# Writes t/data/*.hex: one document per case, with its source value, the
+# encoder options, and show() of the decoded value. Run from the
+# distribution root after a deliberate format change, then review the
+# diff with steriol_dump --hex.
+use v5.36;
+use lib 'lib', 't/lib';
+use Steriol::Encoder;
+use Steriol::Decoder;
+use Steriol::Test qw(show bin2hex);
+
+my @CASES = (
+    # name, value expression, encoder options
+    [ perl_pos_small    => '5' ],
+    [ perl_neg_small    => '-3' ],
+    [ perl_varint       => '300' ],
+    [ perl_neg_varint   => '-300' ],
+    [ perl_uv_max       => '~0' ],
+    [ perl_iv_min       => '-9223372036854775807 - 1' ],
+    [ perl_bigint       => 'Math::BigInt->new("340282366920938463463374607431768211456")' ],
+    [ perl_bigint_neg   => 'Math::BigInt->new("-18446744073709551616")' ],
+    [ perl_rational     => 'Math::BigRat->new("-7/3")' ],
+    [ perl_double       => '0.5' ],
+    [ perl_double_inf   => '-9**9**9' ],
+    [ perl_binary       => '"abc"' ],
+    [ perl_binary_long  => '"x" x 40' ],
+    [ perl_utf8         => '"caf\x{e9} \x{263a} \x{1F600}"' ],
+    [ perl_booleans     => '[!!1, !!0, undef]' ],
+    [ perl_nested       => '[1, [2, [3, []]], {}]' ],
+    [ perl_hash_sorted  => '{ beta => 2, alpha => 1, gamma => [3] }', { canonical => 1 } ],
+    [ perl_hash_copy    => '[ { name => 1 }, { name => 2 } ]', { canonical => 1 } ],
+    [ perl_array_16     => '[ 0 .. 15 ]' ],
+    [ perl_shared       => 'do { my $s = [1]; [ $s, $s ] }' ],
+    [ perl_cycle        => 'do { my $a = []; push @$a, $a; $a }' ],
+    [ perl_weak         => 'do { my $h = { }; $h->{me} = $h; Scalar::Util::weaken($h->{me}); $h }' ],
+    [ perl_alias        => 'do { my $a = [ 5, 6 ]; \$a->[1] = \$a->[0]; $a }' ],
+    [ perl_object       => 'bless { x => 1 }, "Point"', { canonical => 1 } ],
+    [ perl_objectv      => '[ bless([1], "Point"), bless([2], "Point") ]' ],
+    [ perl_regexp       => 'qr/a+b/i' ],
+    [ perl_vstring      => 'v1.22.333' ],
+    [ perl_refs         => '\\\\"x"' ],
+    [ perl_immortals    => '[ \undef, \!!1, \!!0 ]' ],
+    [ rud1_ints         => '[ 1, -5, 300, -300, Math::BigInt->new("100000000000000000000") ]', { plugin => 'rud1' } ],
+    [ rud1_rational     => 'Math::BigRat->new("22/7")', { plugin => 'rud1' } ],
+    [ rud1_exact        => 'Steriol::Exact->plus(Steriol::Exact->root(2, 3), 1)', { plugin => 'rud1' } ],
+    [ rud1_exact_pi     => 'Steriol::Exact->times(Math::BigRat->new("1/2"), Steriol::Exact->pi)', { plugin => 'rud1' } ],
+    [ rud1_infinities   => '[ 9**9**9, -9**9**9 ]', { plugin => 'rud1' } ],
+    [ rud1_f64          => '[ 0.1, 0.5, -2.0 ]', { plugin => 'rud1' } ],
+    [ rud1_typed        => 'Steriol::Typed->new("u8", 7)', { plugin => 'rud1' } ],
+    [ rud1_state        => 'Steriol::State->new(name => "not_found", origin => ["main.rud", 3, 7], message_id => "E0042", data => "x.txt")', { plugin => 'rud1' } ],
+    [ rud1_packed       => 'Steriol::Packed->new("i16", 1, -2, 300)', { plugin => 'rud1' } ],
+    [ rud1_record       => 'do { tie my %r, "Steriol::Hash::Ordered", zeta => 1, alpha => "a"; \%r }', { plugin => 'rud1' } ],
+    [ rud1_record_plain => '{ b => 1, a => [ !!1, !!0, undef ] }', { plugin => 'rud1' } ],
+    [ rud1_str_bytes    => '[ "abc", Steriol::Bytes->new("\x00\xff") ]', { plugin => 'rud1' } ],
+);
+
+require Math::BigInt; require Math::BigRat; require Scalar::Util;
+require Steriol::Exact; require Steriol::Typed; require Steriol::State;
+require Steriol::Packed; require Steriol::Bytes; require Steriol::Hash::Ordered;
+
+for my $case (@CASES) {
+    my ($name, $expr, $opt) = @$case;
+    my $value = eval "use v5.36; use feature 'refaliasing'; no warnings; $expr" // die "$name: $@";
+    my $doc   = Steriol::Encoder->new($opt)->encode($value);
+    my $back  = Steriol::Decoder->new->decode($doc);
+    my $hex   = bin2hex($doc);
+    my $head  = substr($hex, 0, 14, '');
+    my $text  = "# value: $expr\n";
+    $text .= '# options: ' . join(', ', map { "$_ => $opt->{$_}" } sort keys %$opt) . "\n" if $opt;
+    $text .= '# show: ' . show($back) . "\n";
+    $text .= join(' ', unpack '(A8)*', $head) . "\n";
+    $text .= join(' ', unpack '(A2)*', $_) . "\n" for unpack '(A32)*', $hex;
+    open my $fh, '>', "t/data/$name.hex" or die $!;
+    print $fh $text;
+}
+say scalar(@CASES), ' golden files written';

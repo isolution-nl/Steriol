@@ -1,0 +1,17 @@
+Revision history for Steriol
+
+0.001  2026-12-10
+    - First release.
+    - Steriol protocol 1: the format, specified in Steriol::Spec, a
+      modified and incompatible derivative of the Sereal 7.00
+      specification, with its own name and magic.
+    - Pages: one plugin per document, named in the header. Page 0x00
+      Perl, page 0x01 rud1, 0x02 to 0xFF for registered third parties
+      (Steriol::Plugin).
+    - The pure-Perl reference encoder and decoder (Steriol::Encoder::PP,
+      Steriol::Decoder::PP), behind Steriol::Encoder and Steriol::Decoder;
+      STERIOL_PP=1 forces them once an XS backend exists.
+    - Integers of any size, exact rationals, strict UTF-8, exact trees
+      (Steriol::Exact), typed values, states, packed arrays, ordered
+      records (Steriol::Hash::Ordered).
+    - steriol_dump: an annotated hex dump of a document.
