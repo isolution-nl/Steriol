@@ -27,6 +27,7 @@ my %OPTION = map { $_ => 1 } qw(
     refuse_objects no_bless_objects max_recursion_depth max_num_hash_entries
     max_num_array_entries max_string_length ordered_hashes no_thaw_objects
     set_readonly set_readonly_scalars incremental max_uncompressed_size threads
+    validate_utf8
 );
 
 sub new ($class, $opt = undef) {
@@ -52,6 +53,18 @@ sub looks_like_steriol ($self_or_class, $blob = undef) {
     my $vt = ord(substr($blob, 4, 1));
     return '' unless ($vt & 0x0f) == PROTOCOL_VERSION && ($vt >> 4) == 0;
     return PROTOCOL_VERSION;
+}
+
+# The Sereal protocol version (1 to 7) of a raw Sereal document; '' else.
+sub looks_like_sereal ($self_or_class, $blob = undef) {
+    $blob = $self_or_class unless ref $self_or_class || defined $blob;
+    return '' unless defined $blob && length($blob) >= 6;
+    my $magic = substr($blob, 0, 4);
+    my $vt = ord(substr($blob, 4, 1));
+    my $v = $vt & 0x0f;
+    return '' unless $vt >> 4 == 0 && $v >= 1 && $v <= SEREAL_PROTOCOL_MAX
+        && ($v >= 3 ? $magic eq SEREAL_MAGIC_V3 : $magic eq SEREAL_MAGIC_V1);
+    return $v;
 }
 
 # The public decode methods. The input is $_[1] itself, not a copy, so
@@ -160,8 +173,10 @@ sub _decode ($self, $blob, $want_body, $want_header, $off = 0, $stream = 0) {
     my $r = Steriol::Reader->new(buffer => \$blob,
         max_recursion_depth => $self->{max_recursion_depth},
         max_string_length   => $self->{max_string_length});
-    $r->fail('not a Steriol document (bad magic)', 0)
-        unless length($blob) >= 4 && substr($blob, 0, 4) eq MAGIC;
+    my $magic = length($blob) >= 4 ? substr($blob, 0, 4) : '';
+    return _decode_sereal($self, $r, \$blob, $want_body, $want_header, $stream)
+        if $magic eq SEREAL_MAGIC_V1 || $magic eq SEREAL_MAGIC_V3;
+    $r->fail('not a Steriol document (bad magic)', 0) unless $magic eq MAGIC;
     $r->{p} = 4;
     my $vt = $r->byte;
     my ($version, $type) = ($vt & 0x0f, $vt >> 4);
@@ -208,13 +223,44 @@ sub _decode ($self, $blob, $want_body, $want_header, $off = 0, $stream = 0) {
     return ($data, $header, $stop);
 }
 
+# A Sereal document (protocol 1 to 7, raw): no page byte, the Perl page's
+# tags, and Sereal's rules where they differ (see _item).
+sub _decode_sereal ($self, $r, $blobref, $want_body, $want_header, $stream) {
+    my $v3 = substr($$blobref, 0, 4) eq SEREAL_MAGIC_V3;
+    $r->fail('not a Sereal document: no version byte', 4) if length($$blobref) < 5;
+    $r->{p} = 4;
+    my $vt = $r->byte;
+    my ($version, $type) = ($vt & 0x0f, $vt >> 4);
+    $r->fail("unsupported Sereal protocol version $version", 4)
+        unless $version >= 1 && $version <= SEREAL_PROTOCOL_MAX && ($version >= 3) == $v3;
+    if ($type != 0) {
+        my $base = $type & 7;
+        my $what = $type >= 8 && $base <= 4 ? 'a keyed checksum'
+                 : $base == 1 && $version == 1 ? 'compressed (Snappy)'
+                 : $base >= 2 && $base <= 4 ? ('compressed (' . (qw(x x Snappy zlib Zstandard))[$base] . ')')
+                 : 'reserved';
+        $r->fail("Sereal document type $type ($what) is not supported by this implementation", 4);
+    }
+    my $slen   = $r->count('header suffix size', $r->remaining);
+    my $sstart = $r->pos;
+    my $header;
+    if ($slen && $version >= 2 && ($r->byte & 1) && $want_header) {
+        ($header) = $self->_body($r, PAGE_PERL, $r->pos, $sstart + $slen, 0, $version);
+    }
+    $r->{p} = $sstart + $slen;
+    return (undef, $header, 0) unless $want_body;
+    my ($data, $stop) = $self->_body($r, PAGE_PERL, $r->pos, length $$blobref, $stream, $version);
+    return ($data, $header, $stop);
+}
+
 # Decodes one body, from $start to $end, and checks that it fills them
 # (unless $stream). Returns the value and where it ended.
-sub _body ($self, $r, $page, $start, $end, $stream = 0) {
+sub _body ($self, $r, $page, $start, $end, $stream = 0, $sereal = 0) {
     my $sub = Steriol::Reader->new(buffer => $r->{b}, pos => $start, end => $end,
         max_recursion_depth => $self->{max_recursion_depth},
         max_string_length   => $self->{max_string_length},
         page_bits           => $r->{page_bits} // 0);
+    $sub->{max64} = 1 if $sereal;
     $sub->fail('empty document body', $start) if $start >= $end;
     if ($page != PAGE_PERL && $page != PAGE_RUD1) {
         my $v = Steriol::Plugin->by_offset($page)->decode_body($sub);
@@ -227,13 +273,16 @@ sub _body ($self, $r, $page, $start, $end, $stream = 0) {
         page    => $page,
         tracked => {},    # offset => slot (a reference)
         tkind   => {},    # offset => slot | agg | value (a thawed object)
-        strings => {},    # offset => [ string, is_utf8 ]
+        strings => {},    # offset => [ string, is_utf8, offset of invalid UTF-8 ]
         classes => {},    # offset => class name
         weak    => [],
         ordered => $self->{ordered_hashes} // ($page == PAGE_RUD1),
+        vutf8   => $page == PAGE_RUD1 || $self->{validate_utf8},    # check text strings
+        sereal  => $sereal,    # a Sereal document: its protocol version
     };
-    _declarations($s) if $page == PAGE_PERL;
-    $s->{base} = $sub->pos;
+    _declarations($s) if $page == PAGE_PERL && (!$sereal || $sereal >= 7);
+    # Sereal 1: offsets count from 0 at the start of the document
+    $s->{base} = $sereal == 1 ? 1 : $sub->pos;
     my $root;
     my $alias = _item($s, \$root, 0);
     $sub->fail('bytes after the root value') unless $stream || $sub->at_end;
@@ -242,7 +291,8 @@ sub _body ($self, $r, $page, $start, $end, $stream = 0) {
         my ($slot, $at) = @$w;
         weaken($$slot) unless isweak($$slot);
         $sub->fail('a weak reference whose referent nothing else in the document holds', $at)
-            unless defined $$slot;
+            unless defined $$slot || $s->{sereal};    # Sereal leaves undef there
+
     }
     _readonly($root, !$self->{set_readonly}, {}) if $self->{set_readonly} || $self->{set_readonly_scalars};
     return ($root, $sub->pos);
@@ -406,7 +456,11 @@ sub _item ($s, $slot, $in_slot, @pads) {
         return [ alias => $s->{tracked}{$o} ];
     }
     if ($t == WEAKEN) {
-        $r->fail(q(WEAKEN of a WEAKEN), $at) if !$r->at_end && ($r->peek & 0x7f) == WEAKEN;
+        {   # PAD bytes belong to the item after them
+            my $q = $r->pos;
+            $q++ while $q < $r->end && (ord(substr(${ $r->{b} }, $q, 1)) & 0x7f) == PAD;
+            $r->fail(q(WEAKEN of a WEAKEN), $at) if $q < $r->end && (ord(substr(${ $r->{b} }, $q, 1)) & 0x7f) == WEAKEN;
+        }
         $r->enter($at);
         my $alias = _item($s, $slot, 0);
         $r->leave;
@@ -444,7 +498,7 @@ sub _item ($s, $slot, $in_slot, @pads) {
         }
         else {
             $r->fail("class '$class' has no THAW method", $at) unless $class->can('THAW');
-            my $v = eval { $class->THAW('Steriol', @$args) };
+            my $v = eval { $class->THAW($s->{sereal} ? 'Sereal' : 'Steriol', @$args) };
             unless (defined $v || !$@) {
                 my $e = $@ =~ s/\s+\z//r;
                 $r->fail("THAW of class '$class' failed: $e", $at);
@@ -519,7 +573,7 @@ sub _string ($s, $t, $at, $off) {
         $r->check_string_length($n, $at);
         $utf8 = $t == STR_UTF8;
     }
-    my $v = [ $utf8 ? $r->utf8($n) : $r->bytes($n), $utf8 ];
+    my $v = $utf8 ? [ $r->utf8($n, !$s->{vutf8}), 1, $r->{utf8_bad} ] : [ $r->bytes($n), $utf8 ];
     $s->{strings}{$off} = $v;
     return $v;
 }
@@ -535,16 +589,25 @@ sub _string_value ($s, $v) {
     return Steriol::Bytes->new($v->[0]);
 }
 
-# A string item where a name is expected: a string tag or a COPY.
-sub _string_item ($s, $what, $utf8_only = 0) {
+# A string item where a name or key is expected: a string tag or a COPY.
+# $utf8_only: only STR_UTF8 will do; $text: text whose UTF-8 is checked
+# only when text strings are (a hash key). A name (a class, a regexp's
+# pattern or modifiers) is always checked: Perl compiles or looks it up.
+sub _string_item ($s, $what, $utf8_only = 0, $text = 0) {
     my $r   = $s->{r};
     my $at  = $r->pos;
     my $tag = $r->byte;
-    $r->fail("a tracked $what", $at) if $tag & TRACK_FLAG;
+    # the track flag is allowed and has no effect (as in Sereal): REFP and
+    # ALIAS cannot refer to a name or key, COPY and OBJECTV need no flag
+    if ($tag & TRACK_FLAG) {
+        $r->fail('the rud1 page has no tracked items', $at) if $s->{page} != PAGE_PERL;
+        $tag &= 0x7f;
+    }
     my $v = $tag == COPY ? _copy($s, $at)
           : ($tag == BINARY || $tag == STR_UTF8 || $tag >= SHORT_BINARY_0) ? _string($s, $tag, $at, _off($s, $at))
           : $r->fail("the $what is not a string", $at);
     $r->fail("the $what is not a STR_UTF8 string", $at) if $utf8_only && !$v->[1];
+    $r->fail('invalid UTF-8', $v->[2]) if defined $v->[2] && !$text;
     return $v->[0];
 }
 
@@ -578,6 +641,15 @@ sub _refn ($s, $slot, $at) {
         my $reg  = sub ($agg) { _register($s, $_, $agg, 'agg') for @mine };
         $$slot = $nt == ARRAY ? _array($s, $r->count('array count', $r->remaining), $nat, $reg)
                               : _hash($s, _hash_count($s), $nat, $reg);
+        return;
+    }
+    if ($nt == REGEXP && $s->{sereal}) {    # Sereal: the REGEXP is the referent
+        $r->{p}++;
+        my $pat  = _string_item($s, 'regexp pattern');
+        my $mods = _string_item($s, 'regexp modifiers');
+        $$slot = _regexp($s, $pat, $mods, $nat);
+        my @mine = (($next & TRACK_FLAG) ? (_off($s, $nat)) : (), @pads);
+        _register($s, $_, $slot, 'value') for @mine;
         return;
     }
     if ($nt == CANONICAL_UNDEF || $nt == TRUE || $nt == FALSE) {
@@ -624,7 +696,7 @@ sub _hash ($s, $n, $at, $register) {
     $r->enter($at);
     for (1 .. $n) {
         my $kat = $r->pos;
-        my $k   = _string_item($s, 'hash key', $s->{page} == PAGE_RUD1);
+        my $k   = _string_item($s, 'hash key', $s->{page} == PAGE_RUD1, 1);
         $r->fail('a duplicate hash key ' . _show($k), $kat) if exists $h{$k};
         if ($t) {
             my $slot  = $t->_slot($k);

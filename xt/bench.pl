@@ -48,7 +48,7 @@ my %data = (
 );
 
 my %opts  = (plain => {}, canonical => { canonical => 1 }, validate => {});
-# Steriol always checks UTF-8 when decoding; Sereal only with validate_utf8.
+# Both check UTF-8 when decoding only with validate_utf8 (the Perl page).
 my %dopts = (validate => { validate_utf8 => 1 });
 my @cases = ((map { [ $_, 'plain' ] } sort keys %data), [ 'small hashes', 'canonical' ], [ 'large mixed', 'canonical' ],
     [ 'long strings', 'validate' ], [ 'large mixed', 'validate' ]);
@@ -72,13 +72,13 @@ say 'Steriol backend: ', Steriol::Encoder->backend, ', ', Steriol::Decoder->back
 say 'Sereal ', Sereal::Encoder->VERSION, "; $rounds rounds of ${seconds}s, median";
 say 'load before: ', load();
 printf "%-13s %-9s %-6s %11s %11s %6s %9s %9s\n", qw(case options op sereal/s steriol/s ratio sereal_B steriol_B);
-my $td = Steriol::Decoder->new;
 for my $c (@cases) {
     my ($name, $o) = @$c;
     my $d  = $data{$name};
     my $se = Sereal::Encoder->new($opts{$o});
     my $te = Steriol::Encoder->new($opts{$o});
     my $sd = Sereal::Decoder->new($dopts{$o} // {});
+    my $td = Steriol::Decoder->new($dopts{$o} // {});
     my ($sdoc, $tdoc) = ($se->encode($d), $te->encode($d));
     for my $op (qw(encode decode)) {
         my ($s, $t) = $op eq 'encode'

@@ -50,6 +50,9 @@ t/13-xs.t
 t/14-chunks.t
 t/15-dump-gate.t
 t/16-robust.t
+t/17-tracked.t
+t/18-depth.t
+t/19-sereal.t
 t/800_threads.t
 t/data/perl_alias.hex
 t/data/perl_array_16.hex
@@ -82,6 +85,10 @@ t/data/perl_shared_hash.hex
 t/data/perl_shared_scalar.hex
 t/data/perl_short_forms.hex
 t/data/perl_short_keys.hex
+t/data/perl_tracked_class.hex
+t/data/perl_tracked_pad.hex
+t/data/perl_tracked_pad_array.hex
+t/data/perl_tracked_pads.hex
 t/data/perl_utf8.hex
 t/data/perl_uv_max.hex
 t/data/perl_varint.hex
@@ -109,4 +116,5 @@ xt/bench.pl
 xt/pod-coverage.t
 xt/pod.t
 xt/readme.t
+xt/sereal_compat.t
 xt/sereal_suite.t

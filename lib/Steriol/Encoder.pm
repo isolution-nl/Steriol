@@ -42,6 +42,8 @@ Steriol::Encoder - the Steriol encoder, object interface
 
     my $rud1 = Steriol::Encoder->new({ plugin => "rud1" })->encode($value);
 
+    my $sereal = Steriol::Encoder->new({ format => "sereal" })->encode($data);
+
 =head1 DESCRIPTION
 
 The object interface to the Steriol encoder. The option names are
@@ -79,6 +81,24 @@ The class doing the work: C<Steriol::Encoder::PP> or C<Steriol::Encoder::XS>.
 
 =over 4
 
+=item C<format>
+
+C<steriol> (the default) or C<sereal>. Under C<sereal> the encoder writes
+a Sereal document, as an independent conforming implementation of the
+Sereal format (which the Sereal Specification and Format License allows):
+Sereal protocol 7, byte for byte what Sereal::Encoder 7.012 writes with
+the same options. There a Math::BigInt (of any size) is an object like any
+other, a regexp an object of class Regexp around a REFN REGEXP, FREEZE gets
+C<"Sereal"> and its results are always a REFN ARRAY, and the last weak
+reference to data that nothing in the data holds strongly is written
+strong (its WEAKEN a PAD), so that the data survives; Steriol's own format
+refuses that weak reference instead. Only the Perl page exists there:
+another C<plugin> is an error. Document compression is not built yet:
+Sereal's C<compress>, C<snappy> and C<snappy_incr> are refused when true,
+and C<compress_threshold>, C<compress_level> and C<snappy_threshold>, which
+change nothing without compression, are accepted. Outside C<sereal> these
+six are unknown options.
+
 =item C<plugin>
 
 The plugin the document is written for: C<perl> (page byte 0x00, the
@@ -114,7 +134,9 @@ written changed; the PP backend keeps their values).
 
 =item C<max_recursion_depth>
 
-The deepest nesting written, in references followed (C<[[1]]> is 2 deep); default 10000.
+The deepest nesting written, by the decoder's measure (see
+L<Steriol::Decoder/max_recursion_depth>), so that a decoder with the same
+limit reads every document written; default 10000.
 
 =item C<canonical>
 
@@ -124,10 +146,19 @@ plain hashes.
 
 =item C<sort_keys>
 
-The order of a plain hash's keys: 0 as Perl keeps them (the default), 1
-by the length of the key's bytes, then the bytes, 2 in C<cmp> order, 3
+The order of a plain hash's keys: 0 as Perl keeps them in its buckets,
+as Sereal writes them (the default; the order does not change with
+C<PERL_PERTURB_KEYS>), 1 by the length of the key's bytes, then the bytes, 2 in C<cmp> order, 3
 in reverse C<cmp> order. Hashes tied to L<Steriol::Hash::Ordered> keep
 their order.
+A magical hash such as C<%ENV>, or a restricted hash with deleted keys,
+goes in the order of C<keys>, as in Sereal.
+
+A running C<each> on a hash goes on undisturbed when the hash is
+written, whatever the options. The PP backend can keep it only for a
+plain hash whose keys are ASCII or text (with a byte key above ASCII,
+or for a magical or restricted hash, it reads the keys with C<keys>,
+which starts C<each> afresh): pure Perl has no other way to them.
 
 =item C<canonical_refs>
 
@@ -137,7 +168,7 @@ REFN HASH), never as ARRAYREF or HASHREF: see L</"SHORT FORMS">.
 =item C<no_shared_hashkeys>
 
 Write every hash key in full. Without it, a key equal to an earlier one
-is a COPY of it when the COPY is not longer than the key.
+is a COPY of it, whatever their lengths (as in Sereal).
 
 =item C<dedupe_strings>
 
@@ -170,6 +201,25 @@ C<auto> (the default) or a whole number; C<STERIOL_THREADS> in the
 environment overrides it.
 
 =back
+
+=head1 NUMBERS AND STRINGS
+
+A scalar that is both a string and a number (a string used as a number,
+a number used as a string, a dualvar) is written as its integer when the
+string is exactly that signed integer's decimal text (C<"42"> with 42),
+else as its string, so neither face is lost; a float with a string is
+its string, as in Sereal. A C<-0.0> is written with its sign on both
+pages.
+
+Under C<< format => 'sereal' >> the choice is Sereal's (found by testing
+Sereal::Encoder 7.012 as a black box), which looks at the ends of the
+string only: a string with an integer is that integer when the string
+starts like it (C<1> to C<9>, or a minus and C<1> to C<9>, or is C<"0">)
+and ends in a digit, so C<dualvar(5, "16")> is written as 5; with a float
+too, only an integer's plain decimal text gives the integer. A string with
+a float alone is that float when the float is above 0 and the string has
+at least 9 characters, starts with C<1> to C<9> or C<0.>, and ends in C<1>
+to C<9>.
 
 =head1 SHORT FORMS
 

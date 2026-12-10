@@ -50,6 +50,24 @@ pure-Perl reference implementation L<Steriol::Decoder::PP>. Setting
 C<STERIOL_PP=1> in the environment before the module loads forces the
 pure-Perl backend. Both backends give the same results.
 
+=head2 Sereal documents
+
+The decoder also reads Sereal documents, as an independent conforming
+implementation of the Sereal format (which the Sereal Specification and
+Format License allows): raw documents of Sereal protocols 1 to 7, recognised
+by either of Sereal's magics, give what Sereal::Decoder 7.012 returns with
+the same options. THAW gets C<"Sereal">, and a weak reference whose
+referent nothing in the document holds is undef (Steriol's own documents
+refuse it). A compressed or checksummed Sereal document is an error naming
+its method (Snappy, zlib, Zstandard, a keyed checksum): document
+compression is not built yet. Two differences remain: a regexp without its
+object (written under Sereal's C<no_bless_objects>) comes back as a qr//,
+which Perl blesses into Regexp, where Sereal::Decoder gives a bare regexp
+reference; and the stricter checks of L<Steriol::Spec> (duplicate hash
+keys, trailing bytes, offsets to the wrong kind of item) apply to Sereal
+documents too. The XS backend reads protocols 2 to 7 itself and hands
+protocol 1, whose offsets count differently, to the reference code.
+
 =head1 METHODS
 
 =head2 new
@@ -83,6 +101,13 @@ Reads only the header; the body is not looked at.
 The protocol version (1) when C<$blob> starts like a raw Steriol 1
 document, else the empty string. A cheap check, not a validation.
 
+=head2 looks_like_sereal
+
+    Steriol::Decoder->looks_like_sereal($blob)
+
+The Sereal protocol version (1 to 7) when C<$blob> starts like a raw
+Sereal document, else the empty string. A cheap check, not a validation.
+
 =head2 backend
 
 The class doing the work: C<Steriol::Decoder::PP> or C<Steriol::Decoder::XS>.
@@ -102,13 +127,30 @@ of their FREEZE results, without calling THAW.
 
 =item C<max_recursion_depth>
 
-The deepest nesting accepted (C<[[1]]> is 2 deep); default 10000.
+The deepest nesting accepted; default 10000. Each REFN, ARRAY, HASH,
+ARRAYREF_n, HASHREF_n, WEAKEN, OBJECT(V) and OBJECT(V)_FREEZE goes one
+level deeper, as in Sereal: C<[[1]]> is 2 deep when each array is held
+once (ARRAYREF_n), and a shared array, written as REFN ARRAY, takes 2
+levels. On the rud1 page each array, hash, EXACT, TYPED (a float is a
+TYPED C<f64>) and STATE goes one level deeper. The encoders count the
+same way with their own C<max_recursion_depth>. Sereal's decoder counts
+the same levels, but refuses at its limit itself: its limit N allows
+N - 1 levels.
 
 =item C<max_num_hash_entries>, C<max_num_array_entries>, C<max_string_length>
 
 Limits on hash and array sizes and string lengths in bytes; 0, the
 default, means no limit beyond the document's own length: a count larger
 than the bytes left is always refused before anything is allocated.
+
+=item C<validate_utf8>
+
+On the Perl page, refuse invalid UTF-8 in text strings (STR_UTF8) and hash
+keys; off by default, with Sereal's name and meaning. Without it such a
+string is kept as it stands, its bytes with Perl's UTF-8 flag on, as
+Sereal keeps it: Perl may warn about it, or die in a pattern match. Class
+names and a regexp's pattern and modifiers are always checked, as Perl
+looks them up or compiles them, and the rud1 page always checks.
 
 =item C<ordered_hashes>
 

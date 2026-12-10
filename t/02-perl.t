@@ -10,7 +10,7 @@ use Steriol::Encoder;
 use Steriol::Decoder;
 use Math::BigInt;
 use Math::BigRat;
-use Scalar::Util qw(weaken isweak refaddr blessed);
+use Scalar::Util qw(weaken isweak refaddr blessed dualvar);
 
 sub rt ($v, $opt = undef) { decode_steriol(encode_steriol($v, $opt)) }
 
@@ -269,6 +269,72 @@ package Counted {
         isa_ok($obj, 'Counted', "$name: the object");
         is(refaddr($$ref), refaddr($obj), "$name: the reference holds that object");
         is(refaddr($d->[2]), refaddr($ref), "$name: one variable");
+    }
+}
+
+# --- hash order ------------------------------------------------------------
+# A hash is written in the order of Perl's buckets, as Sereal writes it,
+# whatever PERL_PERTURB_KEYS does to keys() (Hash::Util::bucket_array
+# shows that order).
+{
+    require Hash::Util;
+    my $bad = 0;
+    for my $n (2 .. 80) {
+        my %h = map { ("k$_" => 1) } 1 .. $n;
+        my @want = map { ref ? @$_ : () } @{ (Hash::Util::bucket_array(\%h))[0] };
+        my @got = encode_steriol(\%h, { no_shared_hashkeys => 1 }) =~ /[\x61-\x7f](k\d+)\x01/g;
+        $bad++ unless "@got" eq "@want";
+    }
+    is($bad, 0, 'hashes are written in bucket order');
+}
+
+# Encoding a plain hash leaves a caller's each() where it was (both
+# backends; PP also for a key Perl stored as Latin-1 from text, which only
+# keys() spells as text, resets it: see Steriol::Encoder's sort_keys).
+for my $o ({}, { canonical => 1 }, { freeze_callbacks => 1 }) {
+    my %h = map { ("k$_" => [$_]) } 1 .. 200;
+    my $n = 0;
+    while (my ($k) = each %h) {
+        last if ++$n > 400;
+        encode_steriol(\%h, $o);
+    }
+    is($n, 200, 'each() goes on: ' . join('=', %$o));
+}
+
+# A scalar that is both a string and a number: its integer when the string
+# is exactly the decimal text of its signed integer, else its string
+# (bodies in hex; the same bytes as Sereal's for all but the dualvars).
+{
+    no warnings 'numeric';
+    my $used  = sub ($s) { my $x = $s; my $y = $x + 0; $x };
+    my $float = sub ($s) { my $x = $s; my $y = $x * 0.5; $x };
+    my $both  = sub ($s) { my $x = $s; my $y = $x * 0.5; $y = $x | 0; $x };
+    my $text  = sub ($s) { my $x = $s; utf8::upgrade($x); my $y = $x + 0; $x };
+    my @cases = (
+        [ '"42" used as a number',          $used->('42'),     '202a' ],
+        [ '"-1" used as a number',          $used->('-1'),     '1f' ],
+        [ '"12" text used as a number',     $text->('12'),     '0c' ],
+        [ '"3" used as float and integer', $both->('3'),      '03' ],
+        [ 'IV_MIN as a string, used',       $used->('-9223372036854775808'), '3c80808080808080808001' ],
+        [ '42 used as a string',           do { my $x = 42; my $y = "$x"; $x }, '202a' ],
+        [ '"042" used',                     $used->('042'),    '63303432' ],
+        [ '" 42" used',                     $used->(' 42'),    '63203432' ],
+        [ '"+5" used',                      $used->('+5'),     '622b35' ],
+        [ '"-0" used',                      $used->('-0'),     '622d30' ],
+        [ '"1e3" used',                     $used->('1e3'),    '63316533' ],
+        [ '"42abc" used',                   $used->('42abc'),  '653432616263' ],
+        [ '"1.5" used',                     $used->('1.5'),    '63312e35' ],
+        [ '"3" used as a float',            $float->('3'),     '6133' ],
+        [ 'UV_MAX as a string, used',       $used->('18446744073709551615'), '74' . unpack('H*', '18446744073709551615') ],
+        [ 'dualvar(5, "5")',                dualvar(5, '5'),     '05' ],
+        [ 'dualvar(5, "16")',               dualvar(5, '16'),    '623136' ],
+        [ 'dualvar(5, "five")',             dualvar(5, 'five'),  '6466697665' ],
+        [ 'dualvar(1.5, "123456789")',      dualvar(1.5, '123456789'), '69' . unpack('H*', '123456789') ],
+    );
+    for my $c (@cases) {
+        my ($name, $v, $hex) = @$c;
+        is(unpack('H*', substr(encode_steriol($v), 7)), $hex, "string and number: $name");
+        is(decode_steriol(encode_steriol($v)), "$v", "string and number: $name: the string comes back");
     }
 }
 

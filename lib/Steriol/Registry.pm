@@ -13,6 +13,10 @@ use constant {
     MAGIC            => "=\xF3tl",
     PROTOCOL_VERSION => 1,
 
+    SEREAL_MAGIC_V1     => "=srl",        # Sereal protocol 1 and 2
+    SEREAL_MAGIC_V3     => "=\xF3rl",    # Sereal protocol 3 and later
+    SEREAL_PROTOCOL_MAX => 7,             # the newest Sereal protocol read and written
+
     PAGE_PERL => 0x00,
     PAGE_RUD1 => 0x04,
 
@@ -126,7 +130,7 @@ my @PERL = qw(
 );
 my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF R_RATIONAL R_SPAN R_CHUNKED_BINARY R_CHUNKED_STR_UTF8
     RUD1_MODE_PLAIN RUD1_MODE_SPANS @RUD1_TAG_NAME);
-my @CORE = qw(MAGIC PROTOCOL_VERSION PAGE_PERL PAGE_RUD1 PAGE_BITS %PAGE
+my @CORE = qw(MAGIC PROTOCOL_VERSION SEREAL_MAGIC_V1 SEREAL_MAGIC_V3 SEREAL_PROTOCOL_MAX PAGE_PERL PAGE_RUD1 PAGE_BITS %PAGE
     tag_name page_name page_id page_bits varint zigzag);
 
 our @EXPORT_OK   = (@CORE, @SHARED, @PERL, @RUD1);
@@ -246,7 +250,8 @@ and L<Steriol::Plugin> look them up here.
 
 =item C<:core>
 
-C<MAGIC> (C<"=\xF3tl">), C<PROTOCOL_VERSION> (1), C<PAGE_PERL> (0x00),
+C<MAGIC> (C<"=\xF3tl">), C<PROTOCOL_VERSION> (1), C<SEREAL_MAGIC_V1> (C<"=srl">),
+C<SEREAL_MAGIC_V3> (C<"=\xF3rl">), C<SEREAL_PROTOCOL_MAX> (7), C<PAGE_PERL> (0x00),
 C<PAGE_RUD1> (0x04), C<PAGE_BITS> (0x03), C<%PAGE>, and the functions
 below.
 

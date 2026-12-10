@@ -3,6 +3,7 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/lib";
 use Scalar::Util qw(weaken);
+use Hash::Util ();
 no warnings qw(experimental::builtin);
 use Steriol::Encoder;
 use Steriol::Decoder;
@@ -153,7 +154,11 @@ for my $f (sort glob "$FindBin::Bin/data/*.hex") {
     is(canon($page, $xv), canon($page, $pv), "$f: the same data") unless $pe;
 }
 
-# Mutated documents: the same data or the same error.
+# Mutated documents: the same data or the same error, with and without
+# validate_utf8 (a malformed string kept: the canonical form may fail to
+# encode it, alike for both).
+my %pp_val = (plain => Steriol::Decoder::PP->new({ validate_utf8 => 1 }));
+my %xs_val = (plain => Steriol::Decoder->new({ validate_utf8 => 1 }));
 my @seeds = map { read_hex_file($_)->{doc} } sort glob "$FindBin::Bin/data/*.hex";
 my $bad = 0;
 for (1 .. 3000) {
@@ -168,14 +173,17 @@ for (1 .. 3000) {
     }
     my $page = ord(substr($doc, 5, 1)) == 4;
     local $SIG{__WARN__} = sub { $bad++; diag("warning: @_") };
-    my $pv = eval { $pp_dec{plain}->decode($doc) };
-    my $pe = $@;
-    my $xv = eval { $xs_dec{plain}->decode($doc) };
-    my $xe = $@;
-    my $same = $pe || $xe ? nl($pe) eq nl($xe) : canon($page, $pv) eq canon($page, $xv);
-    unless ($same) {
-        $bad++;
-        diag('differs: ' . unpack('H*', $doc) . ": $pe vs $xe") if $bad <= 5;
+    for my $dec ([ \%pp_dec, \%xs_dec ], [ \%pp_val, \%xs_val ]) {
+        my $pv = eval { $dec->[0]{plain}->decode($doc) };
+        my $pe = $@;
+        my $xv = eval { $dec->[1]{plain}->decode($doc) };
+        my $xe = $@;
+        my $same = $pe || $xe ? nl($pe) eq nl($xe)
+            : (eval { canon($page, $pv) } // nl($@)) eq (eval { canon($page, $xv) } // nl($@));
+        unless ($same) {
+            $bad++;
+            diag('differs: ' . unpack('H*', $doc) . ": $pe vs $xe") if $bad <= 5;
+        }
     }
 }
 is($bad, 0, 'mutated documents: the same data or the same error');
@@ -192,27 +200,101 @@ is($bad, 0, 'mutated documents: the same data or the same error');
         ok($back->[0] eq $long && $back->[1] eq $bytes, "long strings, threads $t: decoded");
         my $broken = $doc;
         substr($broken, 7 + 1 + 4 + 600_000, 1) = "\xff";    # inside the text
-        my $pe = eval { Steriol::Decoder::PP->new->decode($broken); '' } // $@;
-        my $xe = eval { Steriol::Decoder->new({ threads => $t })->decode($broken); '' } // $@;
+        my $pe = eval { Steriol::Decoder::PP->new({ validate_utf8 => 1 })->decode($broken); '' } // $@;
+        my $xe = eval { Steriol::Decoder->new({ threads => $t, validate_utf8 => 1 })->decode($broken); '' } // $@;
         like($xe, qr/invalid UTF-8/, "long strings, threads $t: invalid UTF-8 found");
         is(nl($xe), nl($pe), "long strings, threads $t: the same error");
+        # without validate_utf8 (the Perl page's default) the bytes stand
+        my $pb = Steriol::Decoder::PP->new->decode($broken)->[0];
+        my $xb = Steriol::Decoder->new({ threads => $t })->decode($broken)->[0];
+        ok(utf8::is_utf8($xb) && !utf8::valid($xb), "long strings, threads $t: kept unchecked");
+        { use bytes; ok($pb eq $xb, "long strings, threads $t: kept alike") }
     }
 }
 
 # Deep nesting, to the default max_recursion_depth: the C stack holds it.
+# Each hash is held once, so each is a HASHREF_1: one level of the
+# decoder's depth.
 {
-    my $h = {};
-    my $p = $h;
-    for (2 .. 10000) { $p->{a} = {}; $p = $p->{a} }
+    my sub deep ($n) {
+        my $h = {};
+        my $p = $h;
+        for (2 .. $n) { $p->{a} = {}; $p = $p->{a} }
+        return $h;
+    }
+    my $h = deep(10000);
     my $doc = Steriol::Encoder->new->encode($h);
     is($doc, Steriol::Encoder::PP->new->encode($h), 'nesting 10000 deep: encoded alike');
-    my $back = Steriol::Decoder->new({ max_recursion_depth => 20000 })->decode($doc);
+    my $back = Steriol::Decoder->new->decode($doc);
     my $n = 0;
     while (ref $back) { $back = $back->{a}; $n++ }
     is($n, 10000, 'nesting 10000 deep: decoded');
-    $p->{a} = {};
-    eval { Steriol::Encoder->new->encode($h) };
+    eval { Steriol::Encoder->new->encode(deep(10001)) };
     like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(10000\)/, 'nesting 10001 deep: refused');
+}
+
+# The C code walks a hash's buckets: a caller's each() goes on where it
+# was, and a hash that Perl code changes while it is written is an error.
+{
+    my %h = map { ($_ => 1) } 'a' .. 'j';
+    my $n = 0;
+    my ($k) = each %h;
+    $n++;
+    Steriol::Encoder->new->encode(\%h);
+    while (my ($k) = each %h) { last if ++$n > 30 }
+    is($n, 10, 'each() is not reset by encoding');
+
+    # Through Perl's iterator (a magical or restricted hash, as in Sereal):
+    # the caller's place is put back, also a deleted current entry.
+    my %r = map { ($_ => 1) } 'a' .. 'l';
+    Hash::Util::lock_keys(%r);
+    delete @r{qw(k l)};
+    local %ENV = map { ($_ => 1) } 'a' .. 'j';
+    for my $c ([ restricted => \%r ], [ '%ENV' => \%ENV ]) {
+        my ($name, $h) = @$c;
+        for my $o ({}, { canonical => 1 }) {
+            my ($n, @seen) = (0);
+            keys %$h;
+            while (my ($k) = each %$h) {
+                push @seen, $k;
+                last if ++$n > 30;
+                Steriol::Encoder->new($o)->encode($h);
+            }
+            is(join(',', sort @seen), join(',', 'a' .. 'j'), 'each() goes on, ' . $name . (%$o ? ', canonical' : ''));
+        }
+    }
+    {
+        my $n = 0;
+        keys %ENV;
+        while (my ($k) = each %ENV) {
+            last if ++$n > 30;
+            delete $ENV{$k};
+            Steriol::Encoder->new->encode(\%ENV);
+        }
+        is($n, 10, 'each() goes on when its entry was deleted before encoding (%ENV)');
+    }
+
+    package Grow { sub TIESCALAR ($c, $h) { bless [$h], $c } sub FETCH ($s) { $s->[0]{"n$_"} = 1 for 1 .. 100; 1 } }
+    my %g = map { ($_ => [$_]) } 'a' .. 'e';
+    tie $g{c}, 'Grow', \%g;
+    eval { Steriol::Encoder->new->encode(\%g) };
+    like($@, qr/\ASteriol: a hash changed while it was written at /, 'a hash grown while written is refused');
+    for my $o ({ canonical => 1 }, { sort_keys => 2 }) {
+        my %g = map { ($_ => [$_]) } 'a' .. 'e';
+        tie $g{c}, 'Grow', \%g;
+        eval { Steriol::Encoder->new($o)->encode(\%g) };
+        like($@, qr/\ASteriol: a hash changed while it was written at /, 'a hash grown while written is refused, sorted: ' . join('=', %$o));
+    }
+}
+
+# -0.0 with its sign on both pages: the same bytes, read back as -0.0 by both.
+for my $page (qw(perl rud1)) {
+    my $o = { plugin => $page };
+    my $doc = Steriol::Encoder::PP->new($o)->encode([ -0.0 ]);
+    is(Steriol::Encoder->new($o)->encode([ -0.0 ]), $doc, "-0.0 on the $page page: encoded alike");
+    for my $d (Steriol::Decoder::PP->new, Steriol::Decoder->new) {
+        is(sprintf('%g', $d->decode($doc)->[0]), '-0', "-0.0 on the $page page: read back by " . ref($d));
+    }
 }
 
 done_testing;

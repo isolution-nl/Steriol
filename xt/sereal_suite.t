@@ -6,6 +6,10 @@
 #
 # The tests listed in %SKIP check Sereal's bytes or Sereal-only features;
 # each has its reason. Every other test file must pass.
+#
+# With STERIOL_SUITE_FORMAT=sereal the shim writes Sereal documents
+# (format => 'sereal') and reads them, and the tests of Sereal's bytes and
+# of FREEZE that this allows run as well.
 use v5.36;
 use Test::More;
 use File::Spec;
@@ -31,8 +35,8 @@ my %WHY = (
     xs       => "Sereal's C internals (ptable, custom ops, buffer growth, flags)",
     classes  => 'class allow and deny lists, paranoid mode: not in this release',
     alias    => 'alias_smallint, alias_varint_under, use_undef: not in this release',
-    iterator => "encode resets the hash's each() iterator, as Perl's keys() does",
     freeze   => "FREEZE and THAW get the serializer name 'Steriol'",
+    iterator => "PP only: encode resets each() on %ENV (pure Perl reads a magical hash only through its iterator)",
     messages => "checks Sereal's error messages",
 );
 my %SKIP = map { my ($g, @f) = @$_; map { $_ => $g } @f } (
@@ -77,10 +81,25 @@ my %SKIP = map { my ($g, @f) = @$_; map { $_ => $g } @f } (
       map("Decoder/t/$_.t", qw(095_allow_classes 095_paranoid 937_regr_header_callback_input_mutation
         940_regr_constructor_cleanup)) ],
     [ alias => map("Decoder/t/$_.t", qw(070_alias_options 071_alias_reserealize 943_regr_bless_alias_cache)) ],
-    [ iterator => 'Encoder/t/045_each_iterator.t' ],
     [ freeze => 'Encoder/t/130_freezethaw.t' ],
     [ messages => 'Decoder/t/902_bad_input.t', 'Decoder/t/945_regr_limit_options.t' ],
 );
+$SKIP{'Encoder/t/045_each_iterator.t'} = 'iterator' if $ENV{STERIOL_PP};
+
+# STERIOL_SUITE_FORMAT=sereal: the shim writes Sereal documents (format =>
+# 'sereal'), so the tests of Sereal's bytes and of FREEZE run too.
+my $sereal = ($ENV{STERIOL_SUITE_FORMAT} // '') eq 'sereal';
+my $fmt = $sereal ? q(format => 'sereal', ) : '';
+my $looks = $sereal ? 'looks_like_sereal' : 'looks_like_steriol';
+# These read or write Sereal documents and pass then; the rest of the bytes
+# group sets older protocol versions (only 7 is written) or Sereal's internals.
+if ($sereal) {
+    delete @SKIP{ map("Encoder/t/$_.t", qw(005_flags 120_hdr_data 130_freezethaw)),
+        map("Decoder/t/$_.t", qw(005_flags 040_special_vars 060_each 080_set_readonly 092_thaw_scalar
+            110_nobless 195_backcompat 300_overload 550_decode_into 900_regr_issue_15 903_reentrancy
+            904_regr_thaw_state_reuse 936_regr_output_scalar_reuse 964_regr_object_classname_track_flag
+            965_regr_class_slots)) };
+}
 
 # The shim: Sereal::Encoder and Sereal::Decoder made of Steriol.
 my $shim = tempdir(CLEANUP => 1);
@@ -110,12 +129,14 @@ sub new (\$class, \$opt = undef) {
         elsif (\$k eq 'protocol_version' && \$opt->{\$k} == Sereal::Encoder::Constants::SRL_PROTOCOL_VERSION()) { }
         elsif (\$opt->{\$k}) { Carp::croak("Steriol shim: unsupported Sereal option '\$k'") }
     }
-    return bless { s => Steriol::Encoder->new(\\%o) }, \$class;
+    return bless { s => Steriol::Encoder->new({ $fmt%o }) }, \$class;
 }
-sub encode (\$self, \$data, \$header = undef) { \$self->{s}->encode(\$data, \$header) }
-sub encode_sereal (\$data, \$opt = undef) { __PACKAGE__->new(\$opt)->encode(\$data) }
-sub encode_sereal_with_header_data (\$data, \$header, \$opt = undef) { __PACKAGE__->new(\$opt)->encode(\$data, \$header) }
-sub sereal_encode_with_object (\$self, \$data, \$header = undef) { \$self->encode(\$data, \$header) }
+# \@_ as it came: a copy of the data's reference would count as a second
+# holder of the top array or hash, and change its tag and depth.
+sub encode { my \$s = shift->{s}; \$s->encode(\@_) }
+sub encode_sereal { __PACKAGE__->new(\$_[1])->encode(\$_[0]) }
+sub encode_sereal_with_header_data { __PACKAGE__->new(\$_[2])->encode(\$_[0], \$_[1]) }
+sub sereal_encode_with_object { my \$s = shift; \$s->encode(\@_) }
 1;
 PM
 spew("$shim/Sereal/Decoder.pm", <<"PM");
@@ -131,16 +152,14 @@ our \@EXPORT_OK = qw(decode_sereal looks_like_sereal decode_sereal_with_header_d
     sereal_decode_only_header_with_object sereal_decode_with_offset_with_object
     sereal_decode_with_header_and_offset_with_object sereal_decode_only_header_with_offset_with_object);
 our %EXPORT_TAGS = (all => \\\@EXPORT_OK);
-my %PASS = map { \$_ => 1 } qw(refuse_objects no_bless_objects no_thaw_objects max_recursion_depth
+my %PASS = map { \$_ => 1 } qw(refuse_objects no_bless_objects no_thaw_objects max_recursion_depth validate_utf8
     max_num_hash_entries max_num_array_entries max_string_length max_uncompressed_size
     incremental set_readonly set_readonly_scalars);
-# Steriol always checks UTF-8: validate_utf8 is what it does anyway.
-my %SAME = (validate_utf8 => 1);
 sub new (\$class, \$opt = undef) {
     my %o;
     for my \$k (sort keys %{ \$opt // {} }) {
         if (\$PASS{\$k}) { \$o{\$k} = \$opt->{\$k} }
-        elsif (\$SAME{\$k} || !\$opt->{\$k}) { }
+        elsif (!\$opt->{\$k}) { }
         else { Carp::croak("Steriol shim: unsupported Sereal option '\$k'") }
     }
     return bless { s => Steriol::Decoder->new(\\%o) }, \$class;
@@ -152,8 +171,8 @@ sub decode_with_offset { my \$s = shift->{s}; \$s->decode_with_offset(\@_) }
 sub decode_with_header_and_offset { my \$s = shift->{s}; \$s->decode_with_header_and_offset(\@_) }
 sub decode_only_header_with_offset { my \$s = shift->{s}; \$s->decode_only_header_with_offset(\@_) }
 sub bytes_consumed (\$self) { \$self->{s}->bytes_consumed }
-sub looks_like_sereal { my \$b = \@_ > 1 ? \$_[1] : \$_[0]; Steriol::Decoder->looks_like_steriol(\$b) }
-sub scalar_looks_like_sereal (\$b) { Steriol::Decoder->looks_like_steriol(\$b) }
+sub looks_like_sereal { my \$b = \@_ > 1 ? \$_[1] : \$_[0]; Steriol::Decoder->$looks(\$b) }
+sub scalar_looks_like_sereal (\$b) { Steriol::Decoder->$looks(\$b) }
 sub decode_sereal { my \$d = __PACKAGE__->new(\$_[1]); \@_ > 2 ? \$d->decode(\$_[0], \$_[2]) : \$d->decode(\$_[0]) }
 sub decode_sereal_with_header_data { my \$d = __PACKAGE__->new(\$_[1]); \$d->decode_with_header(\$_[0], \@_[ 2 .. \$#_ ]) }
 sub sereal_decode_with_object { my \$s = shift; \$s->decode(\@_) }

@@ -9,7 +9,7 @@ my $H = "=\xF3tl\x01\x00\x00";    # a Perl-page header
 my $R = "=\xF3tl\x01\x04\x00";    # a rud1-page header
 
 my @CASES = (
-    [ 'bad magic',            "=srl\x01\x00\x00\x01",
+    [ 'bad magic',            "=Srl\x01\x00\x00\x01",
         'not a Steriol document (bad magic)', 0 ],
     [ 'short document',       "=\xF3t",
         'not a Steriol document (bad magic)', 0 ],
@@ -183,7 +183,7 @@ my @CASES = (
         'packed count 2 does not fit in the 1 byte left', 13 ],
 );
 
-my $dec = Steriol::Decoder->new;
+my $dec = Steriol::Decoder->new({ validate_utf8 => 1 });    # the UTF-8 cases
 for my $c (@CASES) {
     my ($name, $doc, $msg, $offset) = @$c;
     my @warnings;
@@ -194,13 +194,37 @@ for my $c (@CASES) {
     is(scalar @warnings, 0, "$name: no warnings");
 }
 
+# --- UTF-8 without validate_utf8 ------------------------------------------
+# The Perl page checks text strings and hash keys only under validate_utf8
+# (as Sereal); names are always checked, and the rud1 page checks always.
+{
+    my $plain = Steriol::Decoder->new;
+    my $s = $plain->decode($H . "\x27\x02\xc3\x28");
+    ok(utf8::is_utf8($s) && !utf8::valid($s), 'a malformed text string is kept as it stands');
+    utf8::encode(my $b = $s);
+    is(unpack('H*', $b), 'c328', 'its bytes');
+    my $h = $plain->decode($H . "\x51\x27\x02\xc3\x28\x01");
+    is(scalar(keys %$h), 1, 'a malformed hash key is kept');
+    for my $c ([ 'class name', $H . "\x2c\x27\x02\xc3\x28\x50", 10 ],
+               [ 'regexp pattern', $H . "\x31\x27\x02\xc3\x28\x60", 10 ],
+               [ 'COPY class name', $H . "\x42\x27\x02\xc3\x28\x2c\x2f\x02\x50", 10 ],
+               [ 'rud1 page', $R . "\x27\x02\xc3\x28", 9 ]) {
+        my ($name, $doc, $off) = @$c;
+        eval { $plain->decode($doc) };
+        like($@, qr/\ASteriol: invalid UTF-8 at byte offset $off at /, "$name: checked without validate_utf8");
+    }
+    eval { $dec->decode($H . "\x51\x27\x02\xc3\x28\x01") };
+    like($@, qr/\ASteriol: invalid UTF-8 at byte offset 10 at /, 'a hash key: checked with validate_utf8');
+}
+
 # --- limits ---------------------------------------------------------------
 my $nested = "=\xF3tl\x01\x00\x00" . "\x41" x 5 . "\x01";    # [[[[[1]]]]], short forms
 ok(eval { Steriol::Decoder->new({ max_recursion_depth => 5 })->decode($nested); 1 }, 'depth 5 is allowed');
 eval { Steriol::Decoder->new({ max_recursion_depth => 4 })->decode($nested) };
 like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(4\) at byte offset \d+/, 'decoder depth limit');
+# the inner arrays are constants, held twice: REFN ARRAY, two levels each
 eval { Steriol::Encoder->new({ max_recursion_depth => 3 })->encode([[[[[1]]]]]) };
-like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(3\) at \$data->\[0\]->\[0\]->\[0\]/, 'encoder depth limit');
+like($@, qr/\ASteriol: nesting deeper than max_recursion_depth \(3\) at \$data->\[0\]->\[0\]/, 'encoder depth limit');
 
 my $arr = Steriol::Encoder->new->encode([ 1 .. 20 ]);
 ok(eval { Steriol::Decoder->new({ max_num_array_entries => 20 })->decode($arr); 1 }, '20 entries allowed');

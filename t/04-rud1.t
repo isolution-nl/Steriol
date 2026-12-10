@@ -107,15 +107,15 @@ my @refused = (
     [ 'Math::BigFloat',    do { require Math::BigFloat; Math::BigFloat->new('1.5') }, qr/no form for an object of class 'Math::BigFloat'/ ],
 );
 {
+    # -0.0 has no rational: a DOUBLE with its sign, read back as written
+    # (a rud1 reader drops the sign; Steriol's decoders do not)
     my @w;
     local $SIG{__WARN__} = sub { push @w, @_ };
-    my $doc = $enc->encode([ -0.0 ]);
-    is(unpack('H*', $doc), unpack('H*', $enc->encode([ 0.0 ])), 'the f64 -0.0 is written as 0');
-    is(scalar @w, 1, 'with one warning');
-    like($w[0] // '', qr/\ASteriol: rud1 has one zero: the f64 -0\.0 is written as 0, without its sign, at \$data->\[0\] at /,
-        'the warning says the sign was dropped, and where');
-    my $back = $dec->decode($doc)->[0];
-    is(sprintf('%g', $back), '0', 'and comes back as 0');
+    my $doc = $enc->encode([ -0.0, 0.0 ]);
+    like(unpack('H*', $enc->encode(-0.0)), qr/00230000000000000080\z/, 'the f64 -0.0 is a DOUBLE with its sign');
+    is(scalar @w, 0, 'without a warning');
+    my $back = $dec->decode($doc);
+    is(sprintf('%g %g', @$back), '-0 0', 'and comes back as -0.0');
 }
 for my $c (@refused) {
     my ($name, $v, $re) = @$c;

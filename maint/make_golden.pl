@@ -64,6 +64,20 @@ my @CASES = (
     [ rud1_chunked_bin  => 'Steriol::Bytes->new("0123456789")', { plugin => 'rud1', chunk_size => 4 } ],
 );
 
+# Documents the Steriol encoders never write, which decoders must read:
+# name, note, body hex (Perl page). No value line: t/01-golden.t decodes
+# them only.
+my @DECODE_ONLY = (
+    [ perl_tracked_pad => 'a tracked PAD before a value; a REFP to the PAD offset',
+        '42 bf 01 29 02' ],
+    [ perl_tracked_pads => 'three PADs, two tracked, before a value; REFP and ALIAS to each tracked PAD',
+        '45 bf 3f bf 01 29 02 29 04 2e 02 2e 04' ],
+    [ perl_tracked_pad_array => 'two tracked PADs between REFN and ARRAY; a REFP to each, from inside the array and after it',
+        '42 28 bf bf 2b 01 29 03 29 04' ],
+    [ perl_tracked_class => 'OBJECT with a tracked class name; OBJECTV and COPY to it',
+        '43 2c e3 46 6f 6f 28 2b 00 2d 03 28 2b 00 2f 03' ],
+);
+
 require Math::BigInt; require Math::BigRat; require Scalar::Util;
 require Steriol::Exact; require Steriol::Typed; require Steriol::State;
 require Steriol::Packed; require Steriol::Bytes; require Steriol::Hash::Ordered;
@@ -84,4 +98,14 @@ for my $case (@CASES) {
     open my $fh, '>', "t/data/$name.hex" or die $!;
     print $fh $text;
 }
-say scalar(@CASES), ' golden files written';
+for my $case (@DECODE_ONLY) {
+    my ($name, $note, $body) = @$case;
+    my $doc  = "=\xF3tl\x01\x00\x00" . pack('H*', $body =~ s/\s+//gr);
+    my $back = Steriol::Decoder->new->decode($doc);
+    my $hex  = substr(bin2hex($doc), 14);
+    my $text = "# note: $note\n# show: " . show($back) . "\n3df3746c 010000\n";
+    $text .= join(' ', unpack '(A2)*', $_) . "\n" for unpack '(A32)*', $hex;
+    open my $fh, '>', "t/data/$name.hex" or die $!;
+    print $fh $text;
+}
+say scalar(@CASES) + scalar(@DECODE_ONLY), ' golden files written';

@@ -167,9 +167,10 @@ sub _item ($d, $depth) {
         else { $r->fail(sprintf('unknown extended tag id 0x%02x', $id), $at) }
     }
     elsif ($t == PAD) {
-        _line($d, $at, $depth, $name);
+        # padding belongs to the item after it; a tracked PAD is its offset
+        _line($d, $at, $depth, $tag & TRACK_FLAG ? "$name  the next item" : $name);
         $r->leave;
-        return _item($d, $depth);    # padding belongs to the item after it
+        return _item($d, $depth);
     }
     elsif ($t == UNDEF || $t == NO || $t == YES) { }
     elsif ($perl) {
@@ -253,7 +254,8 @@ Reads a raw Steriol 1 document item by item, without building Perl data,
 and returns one line per item: the byte offset in hex, the item's bytes
 (the first eight), the tag name, and its value. Children are indented
 under their parent. A tracked item shows the body offset that REFP, ALIAS
-and COPY use as C<@N>.
+and COPY use as C<@N>; a tracked PAD (C<PAD+T @N  the next item>) gives
+the item after it one more such offset.
 
 On a malformed document the lines read so far are returned with a last
 line C<error: ...>, the same message L<Steriol::Decoder> gives.

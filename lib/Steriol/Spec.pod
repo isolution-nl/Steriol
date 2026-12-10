@@ -24,6 +24,12 @@ never a Sereal document, and a Sereal decoder rejects it by its magic.
 Steriol is not maintained, approved or endorsed by the Sereal project or
 its authors.
 
+The Perl implementation of Steriol also writes and reads Sereal's own
+documents, as an independent conforming implementation of the Sereal
+format, which the license allows (its sections 1 and 4); see
+L</"SEREAL DOCUMENTS">. Those documents follow the Sereal specification,
+not this one.
+
 The Sereal specification material this document is based on is
 
     Copyright (C) 2012-2016, 2026 by Steffen Mueller
@@ -151,6 +157,38 @@ later by its offset (REFP, ALIAS, COPY, OBJECTV). An encoder should set
 the flag only on items that are referred to. The rud1 page has no
 references, so on the rud1 page the track flag must not be set.
 
+=head2 PAD and the tracked PAD
+
+PAD (0x3F) has no meaning: a run of PAD bytes belongs to the item that
+follows it, so it cannot end the document or stand for an item. PAD may
+precede an item where the format leaves the kind of item open (the root,
+an array element, a hash value, what follows REFN, WEAKEN or an object's
+class name); where it asks for a particular kind (a hash key, a name such
+as an object's class name, a chunk, an EXACT argument, the parts of a
+RATIONAL), that item follows directly.
+
+A PAD may carry the track flag (0xBF), as in Sereal: an encoder may
+rewrite a prefix tag it wrote earlier into PAD in place (for instance when
+it drops a wrapper such as WEAKEN), keeping the track flag of the tag it
+replaces. A decoder records the offset of every tracked PAD in a run as
+the offset of the item that follows the run: a REFP or ALIAS to a tracked
+PAD refers to that item exactly as one to the item's own offset, and a
+run may hold several tracked PADs. Before ARRAY or HASH after a REFN, a
+tracked PAD is the array or hash, like a tracked ARRAY or HASH tag. COPY
+and OBJECTV name a string by the offset of its own tag, never by a PAD
+before it. Where the following item must not be tracked (CANONICAL_UNDEF,
+TRUE and FALSE after REFN, and ALIAS), a tracked PAD before it is an error
+too. The Steriol encoders write no PAD.
+
+=head2 The track flag on names and keys
+
+On the Perl page a string item that is a hash key or a name (the class
+name of OBJECT and OBJECT_FREEZE, the pattern and modifiers of a REGEXP)
+may carry the track flag, as in Sereal, and the flag has no effect there:
+COPY and OBJECTV refer to any string item by its offset, tracked or not,
+and REFP and ALIAS cannot refer to a key or a name, which is no Perl
+value. An encoder should not set it there.
+
 =head2 The shared tags
 
 These tags have the same values and meanings on both built-in pages, the
@@ -207,8 +245,15 @@ BINARY and SHORT_BINARY_n are bytes. STR_UTF8 is text: its bytes must be
 strict UTF-8, the shortest form of Unicode scalar values only, so no
 surrogates (U+D800 to U+DFFF) and nothing above U+10FFFF. An encoder must
 not write, and a decoder must reject, anything else; the error should give
-the offset of the first invalid byte. A length must not exceed the bytes
-left in the document.
+the offset of the first invalid byte. On the Perl page a decoder may leave
+this check of text strings and hash keys to an option, as Sereal does
+(C<validate_utf8>, off by default): unchecked, invalid bytes are kept as
+they stand. It must still check a name it uses as such (an object's
+class name, a REGEXP's pattern and modifiers). The rud1 page is always
+checked. A Perl encoder may take Perl's own UTF-8 as well formed and look
+only for surrogates and code points above U+10FFFF; a malformed string
+(one a decoder kept unchecked) is then written as it stands, as Sereal
+writes it. A length must not exceed the bytes left in the document.
 
 COPY stands for an earlier string item (BINARY, STR_UTF8 or
 SHORT_BINARY_n), with the same kind and content. It is the only way a hash
@@ -350,7 +395,10 @@ content is read.
 
 OBJECT blesses the referent of the reference item that follows into the
 class named by the string item (BINARY, STR_UTF8, SHORT_BINARY_n or a
-COPY). OBJECTV names the class by the offset of an earlier class string.
+COPY). OBJECTV names the class by the offset of an earlier OBJECT's or
+OBJECT_FREEZE's class item, which is the COPY itself when the class was
+given as a COPY (Sereal's decoder takes the COPY's target there instead;
+the Steriol encoders write no COPY as a class name).
 
 OBJECT_FREEZE is an object written by its class's C<FREEZE> method: the
 encoder calls C<< $object->FREEZE("Steriol") >> and writes the class and
@@ -405,7 +453,9 @@ as undef.
 =head2 The Perl mapping
 
 An integer scalar (IV or UV) is written as an integer item; a number held
-only as a float (NV) as DOUBLE; a string with Perl's UTF-8 flag as
+only as a float (NV) as DOUBLE; a scalar that is both a string and a
+number as its integer when the string is exactly that signed integer's
+decimal text, else as its string; a string with Perl's UTF-8 flag as
 STR_UTF8, any other string as BINARY; the builtin booleans as YES and NO.
 A Math::BigInt is an integer item of any size; integers that do not fit
 a native integer decode as Math::BigInt. Every other class, Math::BigRat
@@ -521,7 +571,8 @@ STR_UTF8 (or a COPY of one).
 
 NO and YES are rud1's booleans, UNDEF its empty value. FLOAT, DOUBLE and
 FLOAT_128 may carry finite values of the matching float types; an
-encoder should prefer TYPED, which is exact.
+encoder should prefer TYPED, which is exact. A rud1 reader reads a
+-0.0 as 0, with a warning.
 
 =back
 
@@ -564,8 +615,33 @@ offset before following it, limit nesting depth, and reject anything this
 document does not define: unknown plugins, page bits, types, ids and
 reserved bits,
 overlong varints, invalid UTF-8, duplicate hash keys, and trailing bytes.
+(On the Perl page the check of UTF-8 in text strings and hash keys may be
+an option; see L</Strings>.)
 A decoder that calls code (THAW) or compiles patterns (REGEXP) should let
 the user refuse objects.
+
+Nesting depth is measured as in Sereal's decoder: on the Perl page each
+REFN, ARRAY, HASH, ARRAYREF_n, HASHREF_n, WEAKEN, OBJECT, OBJECTV,
+OBJECT_FREEZE and OBJECTV_FREEZE goes one level deeper (so REFN ARRAY is
+two levels, ARRAYREF_n one), on the rud1 page each ARRAY, HASH,
+ARRAYREF_n, HASHREF_n, EXACT, TYPED and STATE. An encoder that limits
+depth should count the same way, so that a decoder with the same limit
+reads whatever it writes.
+
+=head1 SEREAL DOCUMENTS
+
+This section is not part of the Steriol format. Steriol for Perl writes
+and reads Sereal documents too, as an independent conforming
+implementation of the Sereal format under the Sereal Specification and
+Format License 1.0 (sections 1 and 4). Such a document has Sereal's magic,
+no PAGE byte, and the meaning the authoritative Sereal specification gives
+it; nothing in this document changes it. The encoder writes protocol 7,
+byte for byte as Sereal::Encoder 7.012 does with the same options; the
+decoders read the raw documents of protocols 1 to 7 as Sereal::Decoder
+7.012 does. The compressed and checksummed document types are a documented
+subset left out for now: a decoder refuses them with an error that names
+the method. A Steriol decoder never reads a Sereal document as a Steriol
+one, nor the other way round: the magic decides.
 
 =head1 DIFFERENCES FROM SEREAL 7.00
 
@@ -576,7 +652,8 @@ Every change made to the Sereal 7.00 specification:
 =item 1.
 
 The name is Steriol and the magic is C<=\xF3tl> (0x3D 0xF3 0x74 0x6C).
-Sereal's magics are not accepted.
+A Sereal magic makes a document a Sereal document, read by
+Sereal's rules (see L</"SEREAL DOCUMENTS">), never a Steriol one.
 
 =item 2.
 
@@ -616,7 +693,8 @@ size.
 =item 8.
 
 STR_UTF8 must be strict UTF-8 (no surrogates, nothing above U+10FFFF,
-shortest forms) for encoders and decoders alike.
+shortest forms) for encoders; decoders check it on the rud1 page, and on
+the Perl page as Sereal does: under an option, except for names.
 
 =item 9.
 
@@ -643,7 +721,8 @@ byte.
 
 The decoder rules are tightened: trailing bytes, duplicate hash keys,
 counts larger than the remaining bytes, offsets to the wrong kind of item,
-and weak references without a strong holder are errors.
+and weak references without a strong holder are errors. OBJECTV takes the
+offset of the class item itself, also when that is a COPY.
 
 =item 14.
 

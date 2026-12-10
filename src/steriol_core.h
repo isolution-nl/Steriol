@@ -11,6 +11,8 @@
  *   - varints (any length on the wire; native up to 64 bits here),
  *   - strict UTF-8 validation (shortest forms, no surrogates, at most
  *     U+10FFFF), single-threaded and, for long strings, in parallel,
+ *   - the largest byte of a string, copied in the same pass (NEON or SSE2
+ *     where the compiler has them), for the encoder's check of text,
  *   - an open-addressing map from 64-bit keys to small records,
  *   - a map from byte strings (held elsewhere, by offset) to offsets,
  *   - a lazily started pool of worker threads.
@@ -25,6 +27,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#  include <arm_neon.h>
+#  define STL_NEON 1
+#elif defined(__SSE2__)
+#  include <emmintrin.h>
+#  define STL_SSE2 1
+#endif
 
 #ifndef STERIOL_NO_THREADS
 #  include <pthread.h>
@@ -215,32 +225,82 @@ stl_has_high(const unsigned char *p, size_t n)
     return 0;
 }
 
-/* For UTF-8 that Perl made: whether it holds a surrogate or a code point
- * above U+10FFFF, the only things Perl allows that UTF-8 does not. Both
- * start with a byte of 0xED or above, which is rare in text; blocks
- * without one are passed over in a loop the compiler vectorizes. */
-static int
-stl_perl_utf8_ok(const unsigned char *s, size_t n)
+/* The largest byte of n bytes at s; when d is not NULL, the bytes are also
+ * copied there, in the same pass (one trip through memory, not two). */
+static unsigned char
+stl_max_copy(unsigned char *d, const unsigned char *s, size_t n)
 {
-    size_t i = 0, j;
-    for (;;) {
-        unsigned char m = 0;
-        while (n - i >= 64) {
-            m = 0;
-            for (j = 0; j < 64; j++) m |= (unsigned char)(s[i + j] >= 0xED);
-            if (m) break;
-            i += 64;
+    size_t i = 0;
+    unsigned char m = 0;
+#if defined(STL_NEON)
+    if (n >= 64) {
+        uint8x16_t m0 = vdupq_n_u8(0), m1 = m0, m2 = m0, m3 = m0;
+        for (; n - i >= 64; i += 64) {
+            uint8x16_t a = vld1q_u8(s + i), b = vld1q_u8(s + i + 16);
+            uint8x16_t c = vld1q_u8(s + i + 32), e = vld1q_u8(s + i + 48);
+            if (d) {
+                vst1q_u8(d + i, a); vst1q_u8(d + i + 16, b);
+                vst1q_u8(d + i + 32, c); vst1q_u8(d + i + 48, e);
+            }
+            m0 = vmaxq_u8(m0, a); m1 = vmaxq_u8(m1, b);
+            m2 = vmaxq_u8(m2, c); m3 = vmaxq_u8(m3, e);
         }
-        if (!m) {
-            for (; i < n; i++) if (s[i] >= 0xED) break;
-            if (i >= n) return 1;
+        m = vmaxvq_u8(vmaxq_u8(vmaxq_u8(m0, m1), vmaxq_u8(m2, m3)));
+    }
+#elif defined(STL_SSE2)
+    if (n >= 64) {
+        __m128i m0 = _mm_setzero_si128(), m1 = m0, m2 = m0, m3 = m0, x;
+        unsigned char t[16];
+        int k;
+        for (; n - i >= 64; i += 64) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(s + i));
+            __m128i b = _mm_loadu_si128((const __m128i *)(s + i + 16));
+            __m128i c = _mm_loadu_si128((const __m128i *)(s + i + 32));
+            __m128i e = _mm_loadu_si128((const __m128i *)(s + i + 48));
+            if (d) {
+                _mm_storeu_si128((__m128i *)(d + i), a);
+                _mm_storeu_si128((__m128i *)(d + i + 16), b);
+                _mm_storeu_si128((__m128i *)(d + i + 32), c);
+                _mm_storeu_si128((__m128i *)(d + i + 48), e);
+            }
+            m0 = _mm_max_epu8(m0, a); m1 = _mm_max_epu8(m1, b);
+            m2 = _mm_max_epu8(m2, c); m3 = _mm_max_epu8(m3, e);
         }
-        else for (; s[i] < 0xED; i++) ;
-        /* s[i] >= 0xED: ED A0..BF is a surrogate, F4 90.. and F5.. are above */
+        x = _mm_max_epu8(_mm_max_epu8(m0, m1), _mm_max_epu8(m2, m3));
+        _mm_storeu_si128((__m128i *)t, x);
+        for (k = 0; k < 16; k++) if (t[k] > m) m = t[k];
+    }
+#else
+    if (d) memcpy(d, s, n);
+    d = NULL;
+#endif
+    if (d) for (; i < n; i++) { d[i] = s[i]; if (s[i] > m) m = s[i]; }
+    else for (; i < n; i++) if (s[i] > m) m = s[i];
+    return m;
+}
+
+/* For UTF-8 that Perl made: whether it holds no surrogate and no code
+ * point above U+10FFFF, the only things Perl allows that UTF-8 does not.
+ * Both start with a byte of 0xED or above, which is rare in text: when
+ * the largest byte (m, from stl_max_copy) is below, all is well. */
+static int
+stl_perl_utf8_ok_m(const unsigned char *s, size_t n, unsigned char m)
+{
+    size_t i;
+    if (m < 0xED) return 1;
+    for (i = 0; i < n; i++) {
+        /* ED A0..BF is a surrogate, F4 90.. and F5.. are above */
+        if (s[i] < 0xED) continue;
         if (s[i] == 0xED) { if (i + 1 < n && s[i + 1] >= 0xA0) return 0; }
         else if (s[i] >= 0xF5 || (s[i] == 0xF4 && i + 1 < n && s[i + 1] >= 0x90)) return 0;
-        i++;
     }
+    return 1;
+}
+
+STL_INLINE int
+stl_perl_utf8_ok(const unsigned char *s, size_t n)
+{
+    return stl_perl_utf8_ok_m(s, n, stl_max_copy(NULL, s, n));
 }
 
 /* The number of characters of valid UTF-8. */

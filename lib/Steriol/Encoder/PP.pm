@@ -8,6 +8,7 @@ use B ();
 use Carp ();
 use POSIX ();
 use Scalar::Util qw(blessed reftype refaddr isweak);
+use Hash::Util ();
 use overload ();
 use Math::BigInt ();
 use Math::BigRat ();
@@ -21,8 +22,12 @@ my %OPTION = map { $_ => 1 } qw(
     plugin croak_on_bless refuse_objects no_bless_objects freeze_callbacks
     max_recursion_depth canonical no_shared_hashkeys sort_keys canonical_refs
     dedupe_strings aliased_dedupe_strings undef_unknown stringify_unknown warn_unknown
-    threads chunk_size
+    threads chunk_size format
 );
+
+# Sereal's compression options: under format => 'sereal' compression is
+# refused (not built); the thresholds and the level change nothing then.
+my %COMPRESS = map { $_ => 1 } qw(compress snappy snappy_incr compress_threshold compress_level snappy_threshold);
 
 # The immortals: a reference to one of them is written as such.
 my $UNDEF_ADDR = refaddr(\undef);
@@ -33,9 +38,20 @@ sub new ($class, $opt = undef) {
     $opt //= {};
     Carp::croak('Steriol: the options are a hash reference') unless ref $opt eq 'HASH';
     for my $k (sort keys %$opt) {
-        Carp::croak("Steriol: unknown encoder option '$k'") unless $OPTION{$k};
+        Carp::croak("Steriol: unknown encoder option '$k'") unless $OPTION{$k} || $COMPRESS{$k} && ($opt->{format} // '') eq 'sereal';
     }
     my %self = (max_recursion_depth => 10000, %$opt);
+    my $format = delete($self{format}) // 'steriol';
+    Carp::croak(q(Steriol: format is 'steriol' or 'sereal')) unless $format eq 'steriol' || $format eq 'sereal';
+    if ($format eq 'sereal') {
+        my @on = grep { $self{$_} } qw(compress snappy snappy_incr);
+        Carp::croak("Steriol: Sereal document compression is not built (option '$on[0]')") if @on;
+        delete @self{ keys %COMPRESS };
+        my $p = $self{plugin} // 'perl';
+        Carp::croak("Steriol: a Sereal document has only the Perl page (plugin '$p')")
+            unless $p eq 'perl' || $p eq '0';
+        $self{sereal} = 1;
+    }
     my $plugin = $self{plugin} // 'perl';
     if ($plugin eq 'perl' || $plugin eq '0') { $self{page} = PAGE_PERL }
     elsif ($plugin eq 'rud1' || $plugin eq '4') { $self{page} = PAGE_RUD1 }
@@ -87,6 +103,7 @@ sub encode {
     local $self->{_bits} = 0;
     my $suffix = defined $_[1] ? "\x01" . $self->_body($_[1], $hrc) : '';
     my $body   = $self->_body($_[0], $rc);
+    return SEREAL_MAGIC_V3 . chr(SEREAL_PROTOCOL_MAX) . varint(length $suffix) . $suffix . $body if $self->{sereal};
     return MAGIC . chr(PROTOCOL_VERSION) . chr($self->{page} | $self->{_bits})
         . varint(length $suffix) . $suffix . $body;
 }
@@ -106,8 +123,18 @@ sub _body ($self, $data, $rc) {
         my $s = $self->_state;
         _weak_targets($s, $data, {});
         _emit($s, $data, undef, 0, $rc, 0, 0);
-        for my $w (@{ $s->{pending} }) {
-            Carp::croak($w->[1]) unless $s->{strong}{ $w->[0] };
+        if ($self->{sereal}) {
+            # Sereal: the last weak reference to what nothing holds strongly
+            # becomes strong (its WEAKEN a PAD), so that it survives
+            for my $w (reverse @{ $s->{pending} }) {
+                next if $s->{strong}{ $w->[0] }++;
+                substr($s->{buf}, $w->[2], 1) = chr(PAD);
+            }
+        }
+        else {
+            for my $w (@{ $s->{pending} }) {
+                Carp::croak($w->[1]) unless $s->{strong}{ $w->[0] };
+            }
         }
         return $s->{buf};
     }
@@ -136,7 +163,7 @@ sub _state ($self) {
         keys    => {},    # string => offset of its string tag (keys, dedupe_strings)
         soff    => {},    # string => offset of its tag (aliased_dedupe_strings)
         classes => {},    # class name => offset of its string tag
-        pending => [],    # [ address, message ]: weak references to check at the end
+        pending => [],    # [ address, message, where its WEAKEN is ]: weak references to check at the end
         keep    => [],    # copies of tied values, alive to the end
         path    => [],
         maxd    => $self->{max_recursion_depth},
@@ -145,7 +172,9 @@ sub _state ($self) {
 
 sub _where ($s) { '$data' . join('', @{ $s->{path} }) }
 
-sub _fail ($s, $msg) { Carp::croak("Steriol: $msg at " . _where($s)) }
+# Carp is kept from formatting the arguments on the stack: a malformed
+# string among them (one decoded without validate_utf8) kills its match.
+sub _fail ($s, $msg) { local $Carp::MaxArgNums = -1; Carp::croak("Steriol: $msg at " . _where($s)) }
 
 sub _depth ($s, $depth) {
     _fail($s, "nesting deeper than max_recursion_depth ($s->{maxd})") if $depth > $s->{maxd};
@@ -205,13 +234,42 @@ sub _hash_entries ($s, $h) {
         }
         return @e;
     }
-    for my $k (keys %$h) {
+    for my $k (_bucket_keys($h)) {
         my $rc   = _rc($h->{$k});
         my $addr = refaddr(\$h->{$k});
         my $rep  = _slot_rc($h->{$k}) > 1 || $s->{weak}{$addr};
         push @e, [ $k, $h->{$k}, $addr, $rep, $rc, isweak($h->{$k}) ];
     }
     return @e;
+}
+
+# The keys of a hash as the XS code and Sereal write them: a plain hash in
+# the order of Perl's buckets (independent of PERL_PERTURB_KEYS), read
+# without the hash's iterator, so a caller's each() goes on undisturbed; a
+# magical hash (%ENV) or one with placeholders (a restricted hash with
+# deleted keys) in keys()' order. Hash::Util::bucket_array gives a key that
+# Perl stored as Latin-1 from text as bytes; only keys() spells it as text,
+# so a hash with a byte key above ASCII is read with keys() too, then put
+# in bucket order. keys() resets the iterator: in pure Perl there is no
+# other way to these hashes (the C code keeps the iterator for all).
+sub _bucket_keys ($h) {
+    my $q = _quiet_keys($h);
+    return @$q if $q && !grep { !utf8::is_utf8($_) && /[\x80-\xff]/ } @$q;
+    my @k = keys %$h;
+    return @k unless $q;
+    my (%at, $i);
+    $at{$_} = $i++ for @$q;
+    return sort { $at{$a} <=> $at{$b} } @k;
+}
+
+# The keys of a plain hash in bucket order, good for fetching, without
+# its iterator; undef for a hash bucket_array does not show (magical, with
+# placeholders, or empty).
+sub _quiet_keys ($h) {
+    my ($buckets) = Hash::Util::bucket_array($h);
+    return undef unless ref $buckets;
+    my @k = map { ref ? @$_ : () } @$buckets;
+    return @k == scalar(%$h) ? \@k : undef;
 }
 
 # The hash entries in the order of sort_keys ($sk): 0 as stored, 1 by the
@@ -256,7 +314,7 @@ sub _is_value_class ($v, $rud1 = 0) {
 sub _weak_targets ($s, $v, $seen) {
     return unless ref $v;
     return if $seen->{ refaddr $v }++;
-    return if blessed $v && (_is_value_class($v) || re::is_regexp($v));
+    return if blessed $v && !$s->{o}{sereal} && (_is_value_class($v) || re::is_regexp($v));
     my $type = reftype $v;
     if ($type eq 'ARRAY') {
         return if tied @$v;
@@ -270,7 +328,7 @@ sub _weak_targets ($s, $v, $seen) {
         my $t = tied %$v;
         return if $t && ref $t ne 'Steriol::Hash::Ordered';
         my $h = $t ? $t->{v} : $v;
-        for my $k (keys %$h) {
+        for my $k (@{ _quiet_keys($h) // [ keys %$h ] }) {
             $s->{weak}{ refaddr $h->{$k} } = 1 if isweak($h->{$k});
             _weak_targets($s, $h->{$k}, $seen);
         }
@@ -285,7 +343,6 @@ sub _weak_targets ($s, $v, $seen) {
 # A value; in a slot (an array element or hash value) $slot is its address
 # and $srep whether the slot may be met again.
 sub _emit ($s, $v, $slot, $srep, $rc, $weak, $depth) {
-    _depth($s, $depth + 1) if ref $v;
     if (defined $slot) {
         if ($srep) {
             if (defined(my $o = $s->{off}{$slot})) {
@@ -330,13 +387,13 @@ sub _unknown ($s, $v, $what) {
     return;
 }
 
-my %REF_KIND = (ARRAY => 1, HASH => 2, SCALAR => 3, REF => 3, VSTRING => 3);
+my %REF_KIND = (ARRAY => 1, HASH => 2, SCALAR => 3, REF => 3, VSTRING => 3, REGEXP => 4);
 
 sub _emit_value ($s, $v, $rc, $weak, $depth) {
     return _emit_scalar($s, $v) unless ref $v;
     my $o     = $s->{o};
     my $class = blessed $v;
-    if (defined $class) {
+    if (defined $class && !$o->{sereal}) {    # Sereal: both are objects
         if (_is_value_class($v)) {
             _fail($s, "a weak reference to a $class value cannot stay weak") if $weak;
             $s->{buf} .= _big_item($v, 0);
@@ -344,7 +401,10 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
         }
         if (re::is_regexp($v)) {
             _fail($s, 'a weak reference to a regexp cannot stay weak') if $weak;
-            _emit_class($s, OBJECT, OBJECTV, $class) if $class ne 'Regexp' && !$o->{no_bless_objects};
+            if ($class ne 'Regexp' && !$o->{no_bless_objects}) {
+                _depth($s, $depth + 1);
+                _emit_class($s, OBJECT, OBJECTV, $class);
+            }
             my ($pat, $mods) = re::regexp_pattern($v);
             $s->{buf} .= chr(REGEXP);
             _emit_string($s, $pat);
@@ -354,7 +414,9 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
     }
     my $ra   = refaddr $v;
     my $kind = $REF_KIND{ reftype $v } // 0;
+    $kind = 0 if $kind == 4 && !$o->{sereal};
     if ($kind == 3 && ($ra == $UNDEF_ADDR || $ra == $YES_ADDR || $ra == $NO_ADDR)) {
+        _depth($s, $depth + ($weak ? 2 : 1));
         $s->{buf} .= chr(WEAKEN) if $weak;
         $s->{buf} .= chr(REFN) . chr($ra == $UNDEF_ADDR ? CANONICAL_UNDEF : $ra == $YES_ADDR ? TRUE : FALSE);
         return;
@@ -365,7 +427,7 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
         _fail($s, "found an object of class '$class' and croak_on_bless is set") if $o->{croak_on_bless};
         _fail($s, "found an object of class '$class' and refuse_objects is set") if $o->{refuse_objects};
         if ($o->{freeze_callbacks} && !$o->{no_bless_objects} && $v->can('FREEZE')) {
-            $frozen = [ $v->FREEZE('Steriol') ];
+            $frozen = [ $v->FREEZE($o->{sereal} ? 'Sereal' : 'Steriol') ];
             $s->{frozen}{$ra} = $frozen if $rep;
         }
     }
@@ -379,7 +441,8 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
         $s->{buf} .= chr(WEAKEN);
         $rep = 1;
         push @{ $s->{pending} }, [ $ra, 'Steriol: a weak reference to data that nothing in the data holds'
-            . ' strongly: it would decode as undef at ' . _where($s) ] unless $s->{strong}{$ra};
+            . ' strongly: it would decode as undef at ' . _where($s), length($s->{buf}) - 1 ] unless $s->{strong}{$ra};
+        _depth($s, ++$depth);
     }
     elsif ($rep) {
         $s->{strong}{$ra} = 1;
@@ -394,28 +457,36 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
         if ($frozen) {
             _emit_class($s, OBJECT_FREEZE, OBJECTV_FREEZE, $class);
             push @{ $s->{path} }, '->FREEZE';
-            _depth($s, $depth + 2);
             my @e = _array_entries($s, $frozen);
+            my $short = @e < 16 && !$o->{canonical_refs} && !$rep && !$o->{sereal};    # Sereal: always REFN ARRAY
+            # OBJECT_FREEZE, then ARRAYREF_n or REFN ARRAY
+            _depth($s, $depth += $short ? 2 : 3);
             # met again: the object is the array of its FREEZE results, as
             # in Sereal; the OBJECT_FREEZE tag is the slot holding it
             local $s->{thawing}{$ra} = 1 if $rep;
-            if (@e < 16 && !$o->{canonical_refs} && !$rep) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
+            if ($short) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
             else {
                 $s->{buf} .= chr(REFN);
                 $s->{off}{$ra} = _pos($s) if $rep;
                 $s->{buf} .= chr(ARRAY) . varint(scalar @e);
             }
-            _emit_elements($s, \@e, $depth + 1);
+            _emit_elements($s, \@e, $depth);
             pop @{ $s->{path} };
             return;
         }
         _emit_class($s, OBJECT, OBJECTV, $class);
+        $depth++;    # checked with what follows
     }
     my $long = $rep || $o->{canonical_refs};
     if ($kind == 1) {
         my @e = _array_entries($s, $v);
-        if (!$long && @e < 16) { $s->{buf} .= chr(ARRAYREF_0 + @e) }
+        # the decoder enters ARRAYREF_n once, REFN and ARRAY twice
+        if (!$long && @e < 16) {
+            _depth($s, ++$depth);
+            $s->{buf} .= chr(ARRAYREF_0 + @e);
+        }
         else {
+            _depth($s, $depth += 2);
             $s->{buf} .= chr(REFN);
             $s->{off}{$ra} = _pos($s) if $rep;
             $s->{buf} .= chr(ARRAY) . varint(scalar @e);
@@ -425,8 +496,12 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
     }
     if ($kind == 2) {
         my @e = _sorted_entries($s, $v, $o->{sort_keys});
-        if (!$long && @e < 16) { $s->{buf} .= chr(HASHREF_0 + @e) }
+        if (!$long && @e < 16) {
+            _depth($s, ++$depth);
+            $s->{buf} .= chr(HASHREF_0 + @e);
+        }
         else {
+            _depth($s, $depth += 2);
             $s->{buf} .= chr(REFN);
             $s->{off}{$ra} = _pos($s) if $rep;
             $s->{buf} .= chr(HASH) . varint(scalar @e);
@@ -434,12 +509,23 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
         for my $e (@e) {
             push @{ $s->{path} }, "->{$e->[0]}";
             _emit_key($s, $e->[0]);
-            _emit($s, @$e[ 1 .. 5 ], $depth + 1);
+            _emit($s, @$e[ 1 .. 5 ], $depth);
             pop @{ $s->{path} };
         }
         return;
     }
+    if ($kind == 4) {    # Sereal: a REGEXP behind a REFN
+        _depth($s, $depth + 1);
+        $s->{buf} .= chr(REFN);
+        $s->{off}{$ra} = _pos($s) if $rep;
+        my ($pat, $mods) = re::regexp_pattern($v);
+        $s->{buf} .= chr(REGEXP);
+        _emit_string($s, $pat);
+        _emit_string($s, $mods);
+        return;
+    }
     if ($kind == 3) {
+        _depth($s, $depth + 1);
         $s->{buf} .= chr(REFN);
         $s->{off}{$ra} = _pos($s) if $rep;
         push @{ $s->{path} }, '->$*';
@@ -450,11 +536,11 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
     _fail($s, 'cannot encode a ' . reftype($v) . ' reference');
 }
 
-# The elements of an array, at the array's depth.
+# The elements of an array, at the decoder's depth inside the array.
 sub _emit_elements ($s, $e, $depth) {
     for my $i (0 .. $#$e) {
         push @{ $s->{path} }, "->[$i]";
-        if ($e->[$i]) { _emit($s, @{ $e->[$i] }, $depth + 1) }
+        if ($e->[$i]) { _emit($s, @{ $e->[$i] }, $depth) }
         else          { $s->{buf} .= chr(UNDEF) }
         pop @{ $s->{path} };
     }
@@ -480,19 +566,13 @@ sub _emit_key ($s, $k) {
 
 # A string through the string table: a COPY of an equal earlier one, or
 # the string, entered in the table. A string value takes part when it is
-# longer than 3 characters; a hash key always, and its COPY is written
-# when it is not longer than the key (as Sereal does).
+# longer than 3 characters; a hash key always (as Sereal does).
 sub _emit_shared_string ($s, $str, $key) {
     if ($key || length($str) > 3) {
         my $u  = utf8::is_utf8($str);
         my $id = ($u ? 'u' : 'b') . $str;
         if (defined(my $o = $s->{keys}{$id})) {
-            my $n = $u ? do { my $b = $str; utf8::encode($b); length $b } : length $str;
-            if (!$key || length(varint($o)) <= (!$u && $n < 32 ? $n : length(varint($n)) + $n)) {
-                $s->{buf} .= chr(COPY) . varint($o);
-                return;
-            }
-            _emit_string($s, $str);
+            $s->{buf} .= chr(COPY) . varint($o);
             return;
         }
         $s->{keys}{$id} = _pos($s);
@@ -501,9 +581,14 @@ sub _emit_shared_string ($s, $str, $key) {
     return;
 }
 
+# Perl's UTF-8 is taken as well formed (as in the C code): only its
+# surrogates and code points above U+10FFFF are no UTF-8. Looked for in the
+# bytes, so that a malformed string (one decoded without validate_utf8)
+# is written as the C code writes it instead of killing the match.
 sub _check_text ($s, $str) {
+    utf8::encode(my $b = $str);
     _fail($s, 'a string with a surrogate or a code point above U+10FFFF is not UTF-8')
-        if $str =~ /[\x{D800}-\x{DFFF}]|[^\x{0}-\x{10FFFF}]/;
+        if $b =~ /\xED[\xA0-\xFF]|\xF4[\x90-\xFF]|[\xF5-\xFF]/;
     return;
 }
 
@@ -559,6 +644,24 @@ sub _big_item ($v, $rud1) {
     return _bigint_item($v);
 }
 
+# Sereal's choice for a string that is also a number (found by testing
+# Sereal::Encoder 7.012 as a black box): 1 the integer, 2 the float, 0 the
+# string. With an integer alone it looks only at the ends of the string, so
+# a dualvar whose faces differ may give its number.
+sub _sereal_numeric ($f, $v) {
+    my $str = "$v";
+    my $n = length $str;
+    if ($f & B::SVf_IOK) {
+        return !($f & B::SVf_IVisUV) && $str =~ /\A(?:0|-?[1-9][0-9]*)\z/ ? 1 : 0 if $f & B::SVf_NOK;    # an integer text only
+        my $sign = $f & B::SVf_IVisUV ? -1 : (0 + $v) <=> 0;    # the IV as signed
+        return $str eq '0' ? 1 : 0 unless $sign;
+        return $str =~ /\A[1-9]/ && $str =~ /[0-9]\z/ ? 1 : 0 if $sign > 0;
+        return $str =~ /\A-[1-9]/ && $str =~ /[0-9]\z/ ? 1 : 0;
+    }
+    return 0 unless $f & B::SVf_NOK;
+    return $n >= 9 && 0 + $v > 0 && $str =~ /[1-9]\z/ && $str =~ /\A(?:[1-9]|0\.)/ ? 2 : 0;
+}
+
 sub _emit_scalar ($s, $v) {
     if (!defined $v) { $s->{buf} .= chr(UNDEF); return }
     if (builtin::is_bool($v)) { $s->{buf} .= chr($v ? YES : NO); return }
@@ -574,6 +677,22 @@ sub _emit_scalar ($s, $v) {
         return _emit_int($s, $v) if _iv_flags($v) & B::SVf_IOK;
         $s->{buf} .= _float_item($v);
         return;
+    }
+    # Both a string and a number, as Sereal writes it: the integer when the
+    # string is exactly its decimal text (Perl gives the string back from
+    # it), else the string. A float with a string, and an integer above
+    # IV_MAX with one, are their strings.
+    my $f = _iv_flags($v);
+    if ($s->{o}{sereal} && ($f & B::SVf_POK)) {
+        my $k = _sereal_numeric($f, $v);
+        return _emit_int($s, 0 + $v) if $k == 1;
+        if ($k == 2) { $s->{buf} .= _float_item(0 + $v); return }
+        _emit_value_string($s, $v);
+        return;
+    }
+    if (($f & B::SVf_IOK) && ($f & B::SVf_POK) && !($f & B::SVf_IVisUV)) {
+        my $iv = 0 + $v;
+        return _emit_int($s, $iv) if $v eq "$iv";
     }
     _emit_value_string($s, $v);
     return;
@@ -635,12 +754,11 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
         _r_fail($s, 'a v-string') if $rt eq 'VSTRING';
         if (builtin::created_as_number($v)) {
             return _emit_int($s, $v) if _iv_flags($v) & B::SVf_IOK;
-            return _r_float($s, $v);
+            return _r_float($s, $v, $depth);
         }
         utf8::upgrade($v);
         return _emit_value_string($s, $v);
     }
-    _depth($s, $depth + 1);
     _r_fail($s, 'a weak reference') if $weak;
     my $ra = refaddr $v;
     _r_fail($s, 'a cycle: rud1 values are trees of values') if $s->{onstack}{$ra};
@@ -653,6 +771,7 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
         }
         if ($class eq 'Steriol::Exact') {
             my @a = $v->args;
+            _depth($s, $depth + 1);
             $s->{buf} .= chr(R_EXACT) . varint($v->op_id) . varint(scalar @a);
             for my $i (0 .. $#a) {
                 push @{ $s->{path} }, "->args($i)";
@@ -662,6 +781,7 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
             return;
         }
         if ($class eq 'Steriol::Typed') {
+            _depth($s, $depth + 1);
             $s->{buf} .= chr(R_TYPED);
             _r_str($s, $v->type);
             push @{ $s->{path} }, '->value';
@@ -670,9 +790,11 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
             return;
         }
         if ($class eq 'Steriol::State') {
+            _depth($s, $depth + 1);
             $s->{buf} .= chr(R_STATE);
             _r_str($s, $v->name);
             if (my $o = $v->origin) {
+                _depth($s, $depth + 2);    # the origin array in the STATE
                 $s->{buf} .= chr(ARRAYREF_0 + 3);
                 _r_str($s, $o->[0]);
                 _emit_int($s, 0 + $o->[1]);
@@ -706,6 +828,7 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
     my $type = reftype $v;
     if ($type eq 'ARRAY') {
         my @e = _array_entries($s, $v);
+        _depth($s, $depth + 1);
         $s->{buf} .= @e < 16 ? chr(ARRAYREF_0 + @e) : chr(ARRAY) . varint(scalar @e);
         for my $i (0 .. $#e) {
             push @{ $s->{path} }, "->[$i]";
@@ -717,6 +840,7 @@ sub _r_emit ($s, $v, $depth, $weak, $rc) {
     }
     if ($type eq 'HASH') {
         my @e = _sorted_entries($s, $v, 2);
+        _depth($s, $depth + 1);
         $s->{buf} .= @e < 16 ? chr(HASHREF_0 + @e) : chr(HASH) . varint(scalar @e);
         for my $e (@e) {
             push @{ $s->{path} }, "->{$e->[0]}";
@@ -737,15 +861,15 @@ sub _r_str ($s, $str) {
     return;
 }
 
-# A finite double as rud1's typed f64: its exact rational.
-sub _r_float ($s, $x) {
+# A finite double as rud1's typed f64: its exact rational. A -0.0 has no
+# rational: it is a DOUBLE, with its sign (dropping the sign is the rud1
+# reader's business).
+sub _r_float ($s, $x, $depth) {
     _r_fail($s, 'NaN') if $x != $x;
     if ($x == 9**9**9)  { $s->{buf} .= chr(R_POS_INF); return }
     if ($x == -9**9**9) { $s->{buf} .= chr(R_NEG_INF); return }
-    if ($x == 0 && sprintf('%g', $x) eq '-0') {
-        Carp::carp('Steriol: rud1 has one zero: the f64 -0.0 is written as 0, without its sign, at ' . _where($s));
-        $x = 0.0;
-    }
+    if ($x == 0 && sprintf('%g', $x) eq '-0') { $s->{buf} .= chr(DOUBLE) . pack('d<', $x); return }
+    _depth($s, $depth + 1);    # TYPED
     $s->{buf} .= chr(R_TYPED);
     _r_str($s, 'f64');
     $s->{buf} .= _big_item(_exact_of_double($x), 1);

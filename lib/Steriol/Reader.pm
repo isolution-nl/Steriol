@@ -35,6 +35,7 @@ sub page_bits ($self) { $self->{page_bits} }
 
 sub fail ($self, $msg, $at = undef) {
     $at //= $self->{p};
+    local $Carp::MaxArgNums = -1;    # no malformed string among them (see Encoder::PP::_fail)
     Carp::croak("Steriol: $msg at byte offset $at");
 }
 
@@ -76,6 +77,7 @@ sub varint ($self) {
         $v |= ($b[$_] & 0x7f) << (7 * $_) for 0 .. $#b;
         return $v;
     }
+    $self->fail("a varint above 64 bits (Sereal's limit)", $start) if $self->{max64};
     my $v = Math::BigInt->bzero;
     for my $i (reverse 0 .. $#b) {
         $v->blsft(7)->badd($b[$i] & 0x7f);
@@ -103,14 +105,24 @@ sub zigzag ($self) {
     return $z & 1 ? -($z >> 1) - 1 : $z >> 1;
 }
 
-# A string of $n bytes, checked as strict UTF-8 and decoded.
-sub utf8 ($self, $n) {
+# A string of $n bytes, checked as strict UTF-8 and decoded. With
+# $unchecked, invalid UTF-8 is kept as it stands, and utf8_bad holds the
+# offset of its first invalid byte (else undef).
+sub utf8 ($self, $n, $unchecked = 0) {
     my $start = $self->{p};
     my $s     = $self->bytes($n);
+    $self->{utf8_bad} = undef;
     if ($s =~ /[\x80-\xFF]/) {
         $s =~ /$UTF8/g;
         my $ok = CORE::pos($s) // 0;
-        $self->fail('invalid UTF-8', $start + $ok) if $ok < $n;
+        if ($ok < $n) {
+            $self->fail('invalid UTF-8', $start + $ok) unless $unchecked;
+            # as it stands, with the UTF-8 flag on (Sereal without validate_utf8)
+            $self->{utf8_bad} = $start + $ok;
+            require Encode;
+            Encode::_utf8_on($s);
+            return $s;
+        }
         utf8::decode($s);
     }
     utf8::upgrade($s);

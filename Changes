@@ -25,8 +25,8 @@ earlier protocol version, so upgrade the readers before the writers.
       met; a second meeting sets the track flag of its tag in place.
     - Sereal's sizes on the Perl page: ARRAYREF_n and HASHREF_n for an
       array or hash that one reference holds (Perl's reference count);
-      FLOAT for a double that a float holds exactly; a hash key of any
-      length as a COPY when that is not longer; canonical sets
+      FLOAT for a double that a float holds exactly; a repeated hash key
+      of any length as a COPY; canonical sets
       canonical_refs and sort_keys 1 (length, then bytes). A frozen
       object met again is its REFN ARRAY of FREEZE results.
     - rud1 page: CHUNKED_BINARY (0x39) and CHUNKED_STR_UTF8 (0x3A) for long
@@ -45,3 +45,57 @@ earlier protocol version, so upgrade the readers before the writers.
       records (Steriol::Hash::Ordered), Steriol::Sint for rud1's ZIGZAG.
     - Sereal's option and method names where Sereal has the same feature.
     - steriol_dump: an annotated hex dump of a document.
+    - The tracked PAD (as in Sereal): REFP and ALIAS to a tracked PAD
+      refer to the item after the PAD run; steriol_dump shows it. PAD only
+      where the kind of item is open; the encoders write none.
+    - The track flag on a class name, regexp string or hash key (Perl page)
+      is allowed and has no effect, as in Sereal; REFP and ALIAS cannot
+      refer to them. OBJECTV takes the offset of the class item itself,
+      also when that is a COPY. WEAKEN of a WEAKEN is refused across PADs.
+    - One depth measure, the decoder's (REFN plus ARRAY counts 2, as in
+      Sereal): the encoders count the same way, so a document the default
+      encoder writes passes the default decoder.
+    - Hashes are written in the order of Perl's buckets, as Sereal writes
+      them: the same bytes as Sereal whatever PERL_PERTURB_KEYS does. A
+      caller's each() on the hash goes on undisturbed (C code always; PP
+      for plain hashes with ASCII or text keys). The C code refuses a
+      hash that Perl code changes while it is written. Sereal's test of
+      this, Encoder/t/045_each_iterator.t, now runs in xt/sereal_suite.t.
+    - validate_utf8 (Perl page decoder, off by default, as in Sereal):
+      without it, text strings and hash keys are kept as they stand; class
+      names and regexp strings are always checked, the rud1 page always.
+    - A scalar that is both a string and a number (Perl page): its integer
+      when the string is exactly that signed integer's decimal text
+      ("42" with 42), else its string, as Sereal writes them; a dualvar
+      whose faces differ keeps its string (Sereal may keep the number).
+    - -0.0 keeps its sign on both pages: on the rud1 page, which has no
+      rational for it, it is a DOUBLE (no more conversion to 0 and
+      warning); the decoders return it as -0.0, and dropping the sign is
+      the rud1 reader's business.
+    - A faster C encoder: repeated hash keys found by their shared key
+      (HEK), plain values, arrays and hashes written without the general
+      path, runs of integers at a local pointer, text copied and checked in
+      one pass (NEON or SSE2), a reused key list, an output buffer sized
+      by the last document, small sorted hashes without key records.
+    - Sereal documents, written and read as an independent conforming
+      implementation of the Sereal format (which the Sereal Specification
+      and Format License allows). The encoder option format => 'sereal'
+      (and encode_sereal) writes Sereal protocol 7, byte for byte what
+      Sereal::Encoder 7.012 writes with the same options; its compression
+      options are refused when true. The decoders read raw Sereal
+      documents of protocols 1 to 7 (both magics) and return what
+      Sereal::Decoder 7.012 returns; a compressed or checksummed one is an
+      error naming its method. looks_like_sereal. Checked against Sereal
+      as a black box: t/19-sereal.t pins documents as hex, and
+      xt/sereal_compat.t compares every bench case and golden structure
+      both ways, at every protocol version Sereal writes.
+
+    [Not yet, coming soon]
+    - Document compression (Snappy, zlib, Zstandard) and keyed checksums,
+      for Sereal documents and in Steriol's own.
+    - 0.004: writing Perl-page Steriol and Sereal documents from rud1.
+      0.004 will bring more conversions between rud1 and Perl types,
+      though probably not all of them yet.
+    - Span dictionaries and the UTF-8 external stream form (designed, not
+      built).
+    - ithreads tested on a threaded perl.

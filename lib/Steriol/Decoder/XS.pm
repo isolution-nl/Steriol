@@ -43,7 +43,9 @@ calls into Perl only where Perl does the work (C<THAW>, regexps,
 v-strings, numbers beyond 64 bits, exact numbers and states, Carp for
 the messages). What goes to the reference code is decided from the
 header, before anything is read: a third-party plugin's page, a header
-it does not know, and the C<incremental> option.
+it does not know, a Sereal document of protocol 1 (whose offsets count
+from the document's start), and the C<incremental> option. Sereal
+documents of protocols 2 to 7 it reads itself.
 
 =head1 METHODS
 

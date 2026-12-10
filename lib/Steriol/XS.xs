@@ -191,8 +191,10 @@ typedef struct {
     int page, sort_keys, canonical_refs, no_shared_hashkeys, dedupe, aliased;
     int croak_on_bless, refuse_objects, no_bless, freeze_cb;
     int undef_unknown, stringify_unknown, threads;
+    int sereal;     /* format => 'sereal': Sereal 7 documents */
     IV  warn_unknown, maxd;
     UV  chunk;
+    STRLEN hint;    /* the size of the last document: the next one's first buffer */
 } enc_opt;
 
 #define ENC_MAGIC 0x53e1c0dfU
@@ -254,6 +256,7 @@ typedef struct klist {
     struct klist *next;
     hkey         *ks;
     SSize_t       n;
+    SSize_t       cap;    /* room in ks */
 } klist;
 
 typedef struct {
@@ -264,14 +267,17 @@ typedef struct {
     stl_map   cinfo;      /* stash => class facts (a), class offset (c) */
     stl_smap  strs;       /* key and string table: offsets of earlier strings */
     stl_smap  astrs;      /* aliased_dedupe_strings: strings in slots */
+    stl_map   heks;       /* a shared hash key (HEK) => offset of its string (c); the HEK, held (p) */
     char     *scratch;    /* for upgrading Latin-1 to UTF-8 */
     STRLEN    scratch_cap;
     frame    *fr;
     SSize_t   nfr, capfr;
     klist    *kl;
+    klist    *kfree;      /* popped klists, kept for the next hash */
     AV       *keep;       /* values made here (FREEZE results, copies): alive to the end */
     uint64_t *wkey;       /* weak references whose target had no strong one yet */
     SV      **wpath;
+    size_t   *wpos;       /* where their WEAKEN is */
     size_t    nweak, capweak;
 } enc_t;
 
@@ -287,10 +293,19 @@ enc_free(pTHX_ enc_t *s)
         free(k->ks);
         free(k);
     }
+    while (s->kfree) {
+        klist *k = s->kfree;
+        s->kfree = k->next;
+        free(k->ks);
+        free(k);
+    }
     stl_map_free(&s->refs);
     stl_map_free(&s->cinfo);
     stl_smap_free(&s->strs);
     stl_smap_free(&s->astrs);
+    for (i = 0; i < s->heks.cap; i++)
+        if (s->heks.t[i].key && s->heks.t[i].p) unshare_hek((HEK *)s->heks.t[i].p);
+    stl_map_free(&s->heks);
     free(s->scratch);
     s->scratch = NULL;
     free(s->fr);
@@ -298,7 +313,8 @@ enc_free(pTHX_ enc_t *s)
     for (i = 0; i < s->nweak; i++) SvREFCNT_dec(s->wpath[i]);
     free(s->wkey);
     free(s->wpath);
-    s->wkey = NULL; s->wpath = NULL; s->nweak = s->capweak = 0;
+    free(s->wpos);
+    s->wkey = NULL; s->wpath = NULL; s->wpos = NULL; s->nweak = s->capweak = 0;
     if (s->keep) { SvREFCNT_dec((SV *)s->keep); s->keep = NULL; }
 }
 
@@ -331,7 +347,7 @@ put_varint(pTHX_ enc_t *s, uint64_t v)
     s->ob.len = (char *)stl_varint_put((unsigned char *)s->ob.p + s->ob.len, v) - s->ob.p;
 }
 
-static void
+STL_INLINE void
 put_tag_varint(pTHX_ enc_t *s, int tag, uint64_t v)
 {
     NEED(s, 1 + STL_VARINT_MAX);
@@ -436,6 +452,13 @@ fail_depth(pTHX_ enc_t *s)
     ENC_FAIL(s, "nesting deeper than max_recursion_depth (%" IVdf ")", s->o->maxd);
 }
 
+/* the decoder enters one level more at each REFN, ARRAY, HASH, ARRAYREF_n,
+ * HASHREF_n, WEAKEN, OBJECT(V) and OBJECT(V)_FREEZE (on the rud1 page at
+ * each ARRAY, HASH, ARRAYREF_n, HASHREF_n, EXACT, TYPED and STATE), and
+ * refuses a document that goes deeper than max_recursion_depth: the
+ * encoders count the same, so what they write the same decoder reads */
+#define ENTER_E(s, d) STMT_START { if (STL_UNLIKELY((d) > (s)->o->maxd)) fail_depth(aTHX_ s); } STMT_END
+
 static void
 r_fail(pTHX_ enc_t *s, SV *what)
 {
@@ -507,23 +530,40 @@ check_text(pTHX_ enc_t *s, const char *p, STRLEN n)
         ENC_FAILS(s, "a string with a surrogate or a code point above U+10FFFF is not UTF-8");
 }
 
+/* n bytes to d, which has room for at least 16: a short string in two
+ * overlapping fixed-size moves, not a call to memcpy. */
+STL_INLINE void
+put_short_or_long(char *d, const char *p, STRLEN n)
+{
+    if (n >= 16) memcpy(d, p, n);
+    else if (n >= 8) { memcpy(d, p, 8); memcpy(d + n - 8, p + n - 8, 8); }
+    else if (n >= 4) { memcpy(d, p, 4); memcpy(d + n - 4, p + n - 4, 4); }
+    else { if (n) d[0] = p[0]; if (n > 1) d[1] = p[1]; if (n > 2) d[2] = p[2]; }
+}
+
 /* A string item: STR_UTF8 for text (checked strictly), else BINARY or
  * SHORT_BINARY_n. */
 static void
 emit_string(pTHX_ enc_t *s, const char *p, STRLEN n, int utf8)
 {
-    if (utf8) check_text(aTHX_ s, p, n);
-    NEED(s, 1 + STL_VARINT_MAX + n);
+    NEED(s, 1 + STL_VARINT_MAX + (n < 16 ? 16 : n));
     if (utf8) {
+        /* copied and checked in one pass (see check_text) */
+        unsigned char m;
         PUT(s, T_STR_UTF8);
         s->ob.len = (char *)stl_varint_put((unsigned char *)s->ob.p + s->ob.len, n) - s->ob.p;
+        m = stl_max_copy((unsigned char *)s->ob.p + s->ob.len, (const unsigned char *)p, n);
+        if (STL_UNLIKELY(!stl_perl_utf8_ok_m((const unsigned char *)p, n, m)))
+            ENC_FAILS(s, "a string with a surrogate or a code point above U+10FFFF is not UTF-8");
+        s->ob.len += n;
+        return;
     }
     else if (n < 32) PUT(s, T_SHORT_BINARY + n);
     else {
         PUT(s, T_BINARY);
         s->ob.len = (char *)stl_varint_put((unsigned char *)s->ob.p + s->ob.len, n) - s->ob.p;
     }
-    memcpy(s->ob.p + s->ob.len, p, n);
+    put_short_or_long(s->ob.p + s->ob.len, p, n);
     s->ob.len += n;
 }
 
@@ -538,27 +578,25 @@ over3(const char *p, STRLEN n, int utf8)
 
 /* A string through the string table: a COPY of an equal earlier one, or
  * the string, entered in the table. A string value takes part when it is
- * longer than 3 characters; a hash key always, and its COPY is written
-  * when it is not longer than the key (as Sereal does). */
-static void
+ * longer than 3 characters; a hash key always (as Sereal does). */
+static uint64_t
 emit_shared_string(pTHX_ enc_t *s, const char *p, STRLEN n, int utf8, int key)
 {
     int oom = 0;
     stl_sent *e;
     STRLEN at;
-    if (!key && !over3(p, n, utf8)) { emit_string(aTHX_ s, p, n, utf8); return; }
+    if (!key && !over3(p, n, utf8)) { emit_string(aTHX_ s, p, n, utf8); return 0; }
     e = stl_smap_lookup(&s->strs, (const unsigned char *)s->ob.p, (const unsigned char *)p, n, utf8, 1, &oom);
     if (oom) stl_nomem();
     if (e->off) {
-        if (!key || stl_varint_len(e->off) <= (!utf8 && n < 32 ? n : stl_varint_len(n) + n))
-            put_tag_varint(aTHX_ s, T_COPY, e->off);
-        else emit_string(aTHX_ s, p, n, utf8);
-        return;
+        put_tag_varint(aTHX_ s, T_COPY, e->off);
+        return e->off;
     }
     at = s->ob.len;
     emit_string(aTHX_ s, p, n, utf8);
     e->off = at - s->base + 1;
     e->pos = s->ob.len - n;
+    return e->off;
 }
 
 /* A string value on the rud1 page (p: UTF-8 when text): in chunks above
@@ -593,16 +631,26 @@ r_value_string(pTHX_ enc_t *s, const char *p, STRLEN n, int text)
 
 /* --- numbers --------------------------------------------------------- */
 
-static void
-emit_int(pTHX_ enc_t *s, IV iv, UV uv, int is_uv)
+/* An integer at d, which has room for 1 + STL_VARINT_MAX bytes; returns
+ * the end. */
+STL_INLINE unsigned char *
+put_int(unsigned char *d, IV iv, UV uv, int is_uv)
 {
     if (is_uv || iv >= 0) {
         UV u = is_uv ? uv : (UV)iv;
-        if (u < 16) { NEED(s, 1); PUT(s, u); }
-        else put_tag_varint(aTHX_ s, T_VARINT, u);
+        if (u < 16) *d++ = (unsigned char)u;
+        else { *d++ = T_VARINT; d = stl_varint_put(d, u); }
     }
-    else if (iv >= -16) { NEED(s, 1); PUT(s, 32 + iv); }
-    else put_tag_varint(aTHX_ s, T_NEG_VARINT, (UV)0 - (UV)iv);
+    else if (iv >= -16) *d++ = (unsigned char)(32 + iv);
+    else { *d++ = T_NEG_VARINT; d = stl_varint_put(d, (UV)0 - (UV)iv); }
+    return d;
+}
+
+STL_INLINE void
+emit_int(pTHX_ enc_t *s, IV iv, UV uv, int is_uv)
+{
+    NEED(s, 1 + STL_VARINT_MAX);
+    s->ob.len = (char *)put_int((unsigned char *)s->ob.p + s->ob.len, iv, uv, is_uv) - s->ob.p;
 }
 
 STL_INLINE void
@@ -617,8 +665,10 @@ static void
 emit_double(pTHX_ enc_t *s, NV nv)
 {
     double d = (double)nv;
-    unsigned char b[8];
+    unsigned char b[8] = { 0 };
+    unsigned char *o;
     NEED(s, 9);
+    o = (unsigned char *)s->ob.p + s->ob.len;
     if (d != d || (d >= -FLT_MAX && d <= FLT_MAX) || d == (double)NV_INF || d == -(double)NV_INF) {
         float f = (float)d;
         double back = (double)f;
@@ -627,9 +677,11 @@ emit_double(pTHX_ enc_t *s, NV nv)
 #if BYTEORDER == 0x4321 || BYTEORDER == 0x87654321
             { unsigned char t = b[0]; b[0] = b[3]; b[3] = t; t = b[1]; b[1] = b[2]; b[2] = t; }
 #endif
-            PUT(s, T_FLOAT);
-            memcpy(s->ob.p + s->ob.len, b, 4);
-            s->ob.len += 4;
+            /* 8 bytes copied (room for 9 is there), 5 kept: one fixed copy
+             * for both kinds, which the compiler keeps inline */
+            o[0] = T_FLOAT;
+            memcpy(o + 1, b, 8);
+            s->ob.len += 5;
             return;
         }
     }
@@ -637,9 +689,9 @@ emit_double(pTHX_ enc_t *s, NV nv)
 #if BYTEORDER == 0x4321 || BYTEORDER == 0x87654321
     { int i; for (i = 0; i < 4; i++) { unsigned char t = b[i]; b[i] = b[7 - i]; b[7 - i] = t; } }
 #endif
-    PUT(s, T_DOUBLE);
-    memcpy(s->ob.p + s->ob.len, b, 8);
-    s->ob.len += 8;
+    o[0] = T_DOUBLE;
+    memcpy(o + 1, b, 8);
+    s->ob.len += 9;
 }
 
 /* A Math::BigInt (or on the rud1 page a Math::BigRat) value: its item, as
@@ -671,8 +723,9 @@ class_info(pTHX_ enc_t *s, SV *rv, HV *stash, stl_ent **ent)
         U32 f = CI_DONE;
         int rud1 = s->o->page == PAGE_RUD1;
         const char *name = HvNAME(stash);
-        if ((sv_derived_from_pvn(rv, "Math::BigInt", 12, 0) && !sv_derived_from_pvn(rv, "Math::BigFloat", 14, 0))
-            || (rud1 && sv_derived_from_pvn(rv, "Math::BigRat", 12, 0)))
+        if (!s->o->sereal    /* Sereal: objects like any other */
+            && ((sv_derived_from_pvn(rv, "Math::BigInt", 12, 0) && !sv_derived_from_pvn(rv, "Math::BigFloat", 14, 0))
+                || (rud1 && sv_derived_from_pvn(rv, "Math::BigRat", 12, 0))))
             f |= CI_VALUE;
         if (gv_fetchmeth_pvn(stash, "FREEZE", 6, -1, 0)) f |= CI_FREEZE;
         if (name) {
@@ -694,7 +747,12 @@ class_info(pTHX_ enc_t *s, SV *rv, HV *stash, stl_ent **ent)
 STL_INLINE int
 may_repeat(pTHX_ SV *sv)
 {
-    return SvREFCNT(sv) > 1 || ((SvMAGICAL(sv) || SvTYPE(sv) == SVt_PVHV) && sv_get_backrefs(sv) != NULL);
+    if (SvREFCNT(sv) > 1) return 1;
+#ifdef HvHasAUX
+    /* what sv_get_backrefs looks at, without the call */
+    if (SvTYPE(sv) == SVt_PVHV) return HvHasAUX(sv) && HvAUX((HV *)sv)->xhv_backreferences;
+#endif
+    return (SvMAGICAL(sv) || SvTYPE(sv) == SVt_PVHV) && sv_get_backrefs(sv) != NULL;
 }
 
 STL_INLINE int
@@ -721,20 +779,31 @@ ref_kind(pTHX_ SV *rv)
 
 /* --- hash entries ------------------------------------------------------ */
 
-static int
+/* memcmp, without the call for short keys */
+STL_INLINE int
+key_bytes_cmp(const char *a, const char *b, STRLEN n)
+{
+    STRLEN i;
+    if (n > 16) return memcmp(a, b, n);
+    for (i = 0; i < n; i++)
+        if (a[i] != b[i]) return (unsigned char)a[i] < (unsigned char)b[i] ? -1 : 1;
+    return 0;
+}
+
+STL_INLINE int
 hkey_cmp(const void *pa, const void *pb)
 {
     const hkey *a = (const hkey *)pa, *b = (const hkey *)pb;
     int c;
     if (a->mode == 1) {
         if (a->rawlen != b->rawlen) return a->rawlen < b->rawlen ? -1 : 1;
-        c = memcmp(a->raw, b->raw, a->rawlen);
+        c = key_bytes_cmp(a->raw, b->raw, a->rawlen);
         if (c) return c;
         return a->utf8 - b->utf8;
     }
     {
         STRLEN n = a->uplen < b->uplen ? a->uplen : b->uplen;
-        c = memcmp(a->up, b->up, n);
+        c = key_bytes_cmp(a->up, b->up, n);
         if (!c) c = a->uplen < b->uplen ? -1 : a->uplen > b->uplen ? 1 : 0;
         return a->mode == 3 ? -c : c;
     }
@@ -754,6 +823,11 @@ hkey_set(hkey *k, const char *p, STRLEN n, int utf8, int wasutf8, int mode)
         return;
     }
     k->utf8 = wasutf8;
+    if (!wasutf8 && mode < 2) {
+        /* bytes, and an order by them: no UTF-8 form is needed */
+        k->raw = k->up = p; k->rawlen = k->uplen = n;
+        return;
+    }
     for (i = 0; i < n; i++) m += ((unsigned char)p[i] >= 0x80);
     if (!m) {
         k->raw = k->up = p; k->rawlen = k->uplen = n;
@@ -777,10 +851,20 @@ hkey_set(hkey *k, const char *p, STRLEN n, int utf8, int wasutf8, int mode)
 static hkey *
 klist_push(pTHX_ enc_t *s, SSize_t n)
 {
-    klist *k = (klist *)calloc(1, sizeof(klist));
-    if (!k) stl_nomem();
-    k->ks = (hkey *)calloc(n ? (size_t)n : 1, sizeof(hkey));
-    if (!k->ks) { free(k); stl_nomem(); }
+    klist *k = s->kfree;
+    if (k) s->kfree = k->next;
+    else {
+        k = (klist *)calloc(1, sizeof(klist));
+        if (!k) stl_nomem();
+    }
+    k->n = 0;
+    if (k->cap < n || !k->ks) {
+        SSize_t c = n > 16 ? n : 16;
+        hkey *ks = (hkey *)realloc(k->ks, (size_t)c * sizeof(hkey));
+        if (!ks) { k->next = s->kfree; s->kfree = k; stl_nomem(); }
+        k->ks = ks;
+        k->cap = c;
+    }
     k->next = s->kl;
     s->kl = k;
     return k->ks;
@@ -792,9 +876,10 @@ klist_pop(enc_t *s)
     klist *k = s->kl;
     SSize_t j;
     s->kl = k->next;
-    for (j = 0; j < k->n; j++) free(k->ks[j].mem);
-    free(k->ks);
-    free(k);
+    for (j = 0; j < k->n; j++) if (k->ks[j].mem) free(k->ks[j].mem);
+    k->n = 0;
+    k->next = s->kfree;
+    s->kfree = k;
 }
 
 /* A hash tied to Steriol::Hash::Ordered: its object's inside (keys, values),
@@ -820,9 +905,137 @@ ordered_inside(pTHX_ HV *hv, AV **keys)
     return (HV *)SvRV(*vp);
 }
 
+/* A hash's entries in the order of Perl's buckets, as Sereal writes them
+ * (and Hash::Util::bucket_array shows them): the order does not depend on
+ * PERL_PERTURB_KEYS, and the hash's own iterator, a caller's each(), is
+ * left alone. A magical hash such as %ENV, or one with placeholders (a
+ * restricted hash with deleted keys), goes through Perl's iterator, as
+ * in Sereal; the caller's place in it is kept and put back after (if its
+ * entry is gone by then, each() starts afresh, as after keys()). */
+#ifdef HvHasAUX
+#  define STL_HV_AUX(hv) HvHasAUX(hv)
+#else
+#  define STL_HV_AUX(hv) SvOOK(hv)
+#endif
+typedef struct {
+    HE   **arr;
+    STRLEN max, b;
+    HE    *he;
+    int    iter, kept, lazy;
+    I32    riter;
+    HE    *eiter;
+#ifdef PERL_HASH_RANDOMIZE_KEYS
+    U32    last_rand;
+#endif
+} hwalk;
+
+static void
+hw_start(pTHX_ hwalk *w, HV *hv)
+{
+    w->iter = SvMAGICAL((SV *)hv) || HvPLACEHOLDERS_get(hv) != 0;
+    w->he = NULL;
+    w->b = 0;
+    if (w->iter) {
+        w->kept = STL_HV_AUX(hv) && HvAUX(hv)->xhv_riter != -1;
+        if (w->kept) {
+            struct xpvhv_aux *a = HvAUX(hv);
+            w->riter = a->xhv_riter;
+            w->eiter = a->xhv_eiter;
+#ifdef PERL_HASH_RANDOMIZE_KEYS
+            w->last_rand = a->xhv_last_rand;
+#endif
+            /* a deleted entry the iterator still holds: keep it from being
+             * freed by hv_iterinit; it is the caller's again after */
+            w->lazy = w->eiter && HvLAZYDEL(hv);
+            if (w->lazy) HvLAZYDEL_off(hv);
+        }
+        hv_iterinit(hv);
+        return;
+    }
+    w->arr = HvARRAY(hv);
+    w->max = w->arr ? HvMAX(hv) : 0;
+}
+
+STL_INLINE HE *
+hw_step(hwalk *w)
+{
+    if (w->he) {
+        if (HeNEXT(w->he)) return w->he = HeNEXT(w->he);
+        w->b++;
+    }
+    if (w->arr) {
+        while (w->b <= w->max) {
+            if (w->arr[w->b]) return w->he = w->arr[w->b];
+            w->b++;
+        }
+    }
+    w->he = NULL;
+    w->arr = NULL;
+    return NULL;
+}
+
+/* Puts the caller's iterator back, if its entry is still there. */
+static void
+hw_restore(pTHX_ hwalk *w, HV *hv)
+{
+    struct xpvhv_aux *a;
+    int there = w->lazy || !w->eiter;
+    w->kept = 0;
+    if (!there) {
+        HE **arr = HvARRAY(hv);
+        STRLEN b, max = HvMAX(hv);
+        for (b = 0; arr && b <= max && !there; b++) {
+            HE *e;
+            for (e = arr[b]; e; e = HeNEXT(e))
+                if (e == w->eiter) { there = 1; break; }
+        }
+    }
+    if (!there || !STL_HV_AUX(hv)) return;
+    a = HvAUX(hv);
+    a->xhv_riter = w->riter;
+    a->xhv_eiter = w->eiter;
+#ifdef PERL_HASH_RANDOMIZE_KEYS
+    a->xhv_last_rand = w->last_rand;
+#endif
+    if (w->lazy) HvLAZYDEL_on(hv);
+}
+
+STL_INLINE HE *
+hw_next(pTHX_ hwalk *w, HV *hv)
+{
+    HE *he;
+    if (w->iter) {
+        if (!(he = hv_iternext(hv)) && w->kept) hw_restore(aTHX_ w, hv);
+        return he;
+    }
+    while ((he = hw_step(w)) && STL_UNLIKELY(HeVAL(he) == &PL_sv_placeholder))
+        ;
+    return he;
+}
+
+/* A walk left before its end. */
+STL_INLINE void
+hw_end(pTHX_ hwalk *w, HV *hv)
+{
+    if (w->iter && w->kept) hw_restore(aTHX_ w, hv);
+}
+
+/* After Perl code may have run (a value written): is the walk's entry
+ * still in the hash, unmoved, with as many keys as before? */
+STL_INLINE int
+hw_intact(pTHX_ hwalk *w, HV *hv, STRLEN total)
+{
+    HE *e;
+    if (w->iter) return 1;    /* Perl's iterator copes */
+    if (HvARRAY(hv) != w->arr || HvMAX(hv) != w->max || HvTOTALKEYS(hv) != total) return 0;
+    for (e = w->arr[w->b]; e; e = HeNEXT(e))
+        if (e == w->he) return 1;
+    return 0;
+}
+
 /* The entries of a hash that is sorted, tied or ordered, in the order they
  * are written: Steriol::Hash::Ordered in its order, others by mode (0:
- * as Perl gives them). On the klist; the caller pops it. */
+ * in bucket order, see hwalk). On the klist; the caller pops it. */
 static hkey *
 hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
 {
@@ -874,11 +1087,12 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
     else {
         HE *he;
         int guard = GUARD(s);
+        hwalk w;
         n = (SSize_t)HvUSEDKEYS(hv);
         ks = klist_push(aTHX_ s, n);
-        hv_iterinit(hv);
+        hw_start(aTHX_ &w, hv);
         i = 0;
-        while ((he = hv_iternext(hv)) && i < n) {
+        while ((he = hw_next(aTHX_ &w, hv)) && i < n) {
             const char *kp = HeKEY(he);
             if (guard) kp = SvPVX(keep(aTHX_ s, newSVpvn(kp, HeKLEN(he))));
             hkey_set(&ks[i], kp, HeKLEN(he), HeKUTF8(he) ? 1 : 0, HeKWASUTF8(he) ? 1 : 0, mode);
@@ -888,9 +1102,21 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
             if (guard) keep(aTHX_ s, SvREFCNT_inc_simple_NN(HeVAL(he)));
             i++;
         }
+        hw_end(aTHX_ &w, hv);
         n = i;
     }
-    if (mode) qsort(ks, (size_t)n, sizeof(hkey), hkey_cmp);
+    if (mode && n > 1) {
+        if (n <= 12) {
+            /* few keys: an insertion sort, without qsort's calls */
+            SSize_t a, b;
+            for (a = 1; a < n; a++) {
+                hkey t = ks[a];
+                for (b = a; b > 0 && hkey_cmp(&ks[b - 1], &t) > 0; b--) ks[b] = ks[b - 1];
+                ks[b] = t;
+            }
+        }
+        else qsort(ks, (size_t)n, sizeof(hkey), hkey_cmp);
+    }
     *count = n;
     return ks;
 }
@@ -903,10 +1129,31 @@ emit_key(pTHX_ enc_t *s, const char *p, STRLEN n, int utf8)
     else emit_shared_string(aTHX_ s, p, n, utf8, 1);
 }
 
+/* The key of a hash entry whose keys Perl shares (one HEK for equal keys):
+ * a repeated key is found by the HEK's address, without hashing its bytes.
+ * The first time goes through the key table, so the bytes are those
+ * emit_key writes; the HEK is held to the end, so its address stays its. */
+STL_INLINE void
+emit_hek(pTHX_ enc_t *s, HEK *hek)
+{
+    stl_ent *e = stl_map_find(&s->heks, (uint64_t)PTR2UV(hek));
+    uint64_t off;
+    if (e) {
+        put_tag_varint(aTHX_ s, T_COPY, e->c);
+        return;
+    }
+    off = emit_shared_string(aTHX_ s, HEK_KEY(hek), HEK_LEN(hek), HEK_UTF8(hek) ? 1 : 0, 1);
+    e = map_get(aTHX_ &s->heks, hek);
+    e->c = off;
+    e->p = share_hek_hek(hek);
+}
+
 /* --- the Perl page ------------------------------------------------------ */
 
 static void emit(pTHX_ enc_t *s, SV *v, SV *slot, IV depth);
 static void emit_value(pTHX_ enc_t *s, SV *v, IV depth);
+static void emit_av(pTHX_ enc_t *s, AV *av, int longform, uint64_t reg, IV depth);
+static void emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth);
 
 /* A value that has no form on the Perl page (code, globs, I/O handles and
  * the like): an error, or undef or a string by undef_unknown and
@@ -965,6 +1212,49 @@ emit_vstring(pTHX_ enc_t *s, SV *v)
     put_bytes(aTHX_ s, mg->mg_ptr, (STRLEN)mg->mg_len);
 }
 
+/* Is p, n exactly the decimal text of iv (as Perl writes it: no sign
+ * for 0, no leading zeros or plus)? */
+static int
+iv_text_is(const char *p, STRLEN n, IV iv)
+{
+    char b[24], *e = b + sizeof b, *d = e;
+    UV u = iv < 0 ? (UV)0 - (UV)iv : (UV)iv;
+    if (n == 0 || n > 20) return 0;
+    do { *--d = (char)('0' + u % 10); u /= 10; } while (u);
+    if (iv < 0) *--d = '-';
+    return (STRLEN)(e - d) == n && memcmp(d, p, n) == 0;
+}
+
+/* Sereal's choice for a string that is also a number (found by testing
+ * Sereal::Encoder 7.012 as a black box): 1 the integer, 2 the float, 0 the
+ * string. With an integer alone it looks only at the ends of the string,
+ * so a dualvar whose faces differ may give its number. */
+static int
+sereal_numeric(U32 f, const char *p, STRLEN n, SV *v)
+{
+#define SN_D19(c) ((c) >= '1' && (c) <= '9')
+#define SN_D09(c) ((c) >= '0' && (c) <= '9')
+    if (f & SVf_IOK) {
+        IV iv = SvIVX(v);    /* signed, also for a UV */
+        if (f & SVf_NOK) {    /* an integer text only */
+            STRLEN i = n && p[0] == '-' ? 1 : 0;
+            if (f & SVf_IVisUV) return 0;
+            if (n == 1 && p[0] == '0') return 1;
+            if (i >= n || !SN_D19(p[i])) return 0;
+            for (i++; i < n; i++) if (!SN_D09(p[i])) return 0;
+            return 1;
+        }
+        if (iv == 0) return n == 1 && p[0] == '0';
+        if (iv > 0) return n && SN_D19(p[0]) && SN_D09(p[n - 1]);
+        return n >= 2 && p[0] == '-' && SN_D19(p[1]) && SN_D09(p[n - 1]);
+    }
+    if (n >= 9 && SvNVX(v) > 0 && SN_D19(p[n - 1]) && (SN_D19(p[0]) || (p[0] == '0' && p[1] == '.')))
+        return 2;
+    return 0;
+#undef SN_D19
+#undef SN_D09
+}
+
 static void
 emit_scalar(pTHX_ enc_t *s, SV *v)
 {
@@ -977,6 +1267,18 @@ emit_scalar(pTHX_ enc_t *s, SV *v)
     if ((f & (SVf_IOK | SVf_NOK)) && !(f & SVf_POK)) {
         if (f & SVf_IOK) emit_sv_int(aTHX_ s, v);
         else emit_double(aTHX_ s, SvNVX(v));
+        return;
+    }
+    if (s->o->sereal && (f & SVf_POK) && (f & (SVf_IOK | SVf_NOK))) {
+        int k = sereal_numeric(f, SvPVX(v), SvCUR(v), v);
+        if (k == 1) { emit_sv_int(aTHX_ s, v); return; }
+        if (k == 2) { emit_double(aTHX_ s, SvNVX(v)); return; }
+    }
+    /* both a string and a number, as Sereal writes it: the integer when
+     * the string is exactly its decimal text, else the string */
+    if ((f & (SVf_IOK | SVf_POK | SVf_IVisUV)) == (SVf_IOK | SVf_POK)
+        && iv_text_is(SvPVX(v), SvCUR(v), SvIVX(v))) {
+        emit_sv_int(aTHX_ s, v);
         return;
     }
     {
@@ -1030,7 +1332,8 @@ call_freeze(pTHX_ enc_t *s, SV *v)
     PUSHMARK(SP);
     EXTEND(SP, 2);
     PUSHs(v);
-    mPUSHp("Steriol", 7);
+    if (s->o->sereal) mPUSHp("Sereal", 6);
+    else mPUSHp("Steriol", 7);
     PUTBACK;
     n = call_method("FREEZE", G_LIST);
     SPAGAIN;
@@ -1057,9 +1360,15 @@ weak_pending(pTHX_ enc_t *s, SV *rv)
         np = (SV **)realloc(s->wpath, nc * sizeof(SV *));
         if (!np) stl_nomem();
         s->wpath = np;
+        {
+            size_t *pp = (size_t *)realloc(s->wpos, nc * sizeof(size_t));
+            if (!pp) stl_nomem();
+            s->wpos = pp;
+        }
         s->capweak = nc;
     }
     s->wkey[s->nweak] = (uint64_t)PTR2UV(rv);
+    s->wpos[s->nweak] = s->ob.len - 1;    /* just written */
     {
         SV *m = enc_message(aTHX_ s, sv_2mortal(newSVpvs(
             "a weak reference to data that nothing in the data holds strongly: it would decode as undef")));
@@ -1072,6 +1381,17 @@ static void
 weak_check(pTHX_ enc_t *s)
 {
     size_t i;
+    if (s->o->sereal) {
+        /* Sereal: the last weak reference to what nothing holds strongly
+         * becomes strong (its WEAKEN a PAD), so that it survives */
+        for (i = s->nweak; i-- > 0;) {
+            stl_ent *e = stl_map_find(&s->refs, s->wkey[i]);
+            if (e && (e->a & EF_STRONG)) continue;
+            s->ob.p[s->wpos[i]] = T_PAD;
+            if (e) e->a |= EF_STRONG;
+        }
+        return;
+    }
     for (i = 0; i < s->nweak; i++) {
         stl_ent *e = stl_map_find(&s->refs, s->wkey[i]);
         if (!e || !(e->a & EF_STRONG)) {
@@ -1081,28 +1401,132 @@ weak_check(pTHX_ enc_t *s)
     }
 }
 
-/* The elements of an array, at depth (the array's). */
+/* An integer without magic that only its slot holds (el may be NULL) */
+#define PLAIN_INT(el) ((el) && (SvFLAGS(el) & (SVf_IOK | SVf_POK | SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) == SVf_IOK \
+                       && SvREFCNT(el) == 1)
+
+/* The entries of a hash of fewer than 16 keys in sort_keys 1 order (the
+ * length of the key's bytes, then the bytes, then bytes before text), as
+ * hash_entries gives them, without its key records; -1 when a key needs
+ * them (a text key Perl stored as Latin-1). */
+static SSize_t
+few_sorted(pTHX_ HV *hv, SSize_t n, HE **few)
+{
+    hwalk w;
+    HE *he;
+    SSize_t m = 0, a, b;
+    hw_start(aTHX_ &w, hv);
+    while ((he = hw_next(aTHX_ &w, hv))) {
+        if (m == n || HeKWASUTF8(he)) { hw_end(aTHX_ &w, hv); return -1; }
+        few[m++] = he;
+    }
+    if (m != n) return -1;
+    for (a = 1; a < n; a++) {
+        HE *t = few[a];
+        I32 tl = HeKLEN(t);
+        for (b = a; b > 0; b--) {
+            HE *p = few[b - 1];
+            I32 pl = HeKLEN(p);
+            int c = pl != tl ? (pl < tl ? -1 : 1) : key_bytes_cmp(HeKEY(p), HeKEY(t), (STRLEN)tl);
+            if (!c) c = (HeKUTF8(p) ? 1 : 0) - (HeKUTF8(t) ? 1 : 0);
+            if (c <= 0) break;
+            few[b] = p;
+        }
+        few[b] = t;
+    }
+    return n;
+}
+
+/* A value in a slot that only this slot holds, without magic: a plain
+ * integer, double or string, written at once (what emit would write, by a
+ * shorter way). 0 for anything else. */
+STL_INLINE int
+emit_plain(pTHX_ enc_t *s, SV *v)
+{
+    U32 f = SvFLAGS(v);
+    if ((f & (SVf_IOK | SVf_POK | SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) == SVf_IOK) {
+        if (SvREFCNT(v) != 1) return 0;
+        emit_sv_int(aTHX_ s, v);
+        return 1;
+    }
+    if (SvREFCNT(v) != 1 || SvTYPE(v) > SVt_PVMG) return 0;
+    switch (f & (SVf_IOK | SVf_NOK | SVf_POK | SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) {
+    case SVf_NOK:
+        emit_double(aTHX_ s, SvNVX(v));
+        return 1;
+    case SVf_POK:
+        if (s->o->dedupe || s->o->aliased) return 0;
+        emit_string(aTHX_ s, SvPVX(v), SvCUR(v), SvUTF8(v) ? 1 : 0);
+        return 1;
+    }
+    return 0;
+}
+
+/* A reference in a slot that only this slot holds, without magic, to an
+ * array or hash that only it holds, not an object, without magic: the
+ * array or hash written at once (what emit would write, by a shorter way).
+ * 0 for anything else. */
+STL_INLINE int
+emit_plain_ref(pTHX_ enc_t *s, SV *v, IV depth)
+{
+    SV *rv;
+    if ((SvFLAGS(v) & (SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) != SVf_ROK || SvREFCNT(v) != 1 || SvWEAKREF(v))
+        return 0;
+    rv = SvRV(v);
+    if (SvOBJECT(rv) || SvMAGICAL(rv)) return 0;
+    if (may_repeat(aTHX_ rv)) {
+        /* met before: a REFP to it, as emit_value writes it */
+        stl_ent *e;
+        if ((SvTYPE(rv) != SVt_PVAV && SvTYPE(rv) != SVt_PVHV)
+            || !(e = stl_map_find(&s->refs, (uint64_t)PTR2UV(rv))) || !e->c || (e->a & EF_THAWING))
+            return 0;
+        e->a |= EF_STRONG;
+        put_tag_varint(aTHX_ s, T_REFP, e->c);
+        SET_TRACK(s, e->c);
+        return 1;
+    }
+    if (SvTYPE(rv) == SVt_PVAV) emit_av(aTHX_ s, (AV *)rv, s->o->canonical_refs, 0, depth);
+    else if (SvTYPE(rv) == SVt_PVHV) emit_hv(aTHX_ s, (HV *)rv, s->o->canonical_refs, 0, depth);
+    else return 0;
+    return 1;
+}
+
+/* The elements of an array, at depth: the decoder's depth inside the array
+ * (see emit_value). */
 static void
 emit_elements(pTHX_ enc_t *s, AV *av, SSize_t n, int tied, IV depth)
 {
     SSize_t i, f = fr_push(aTHX_ s, F_IDX);
     for (i = 0; i < n; i++) {
         SV *el;
+        if (!tied && PLAIN_INT(AvARRAY(av)[i])) {
+            /* a run of plain integers, the most common elements, written
+             * at a local pointer: no error can come of them, so the path
+             * need not know where they are */
+            do {
+                SSize_t stop = n - i > 256 ? i + 256 : n;
+                SV **arr = AvARRAY(av);
+                unsigned char *d;
+                NEED(s, (STRLEN)(stop - i) * (1 + STL_VARINT_MAX));
+                d = (unsigned char *)s->ob.p + s->ob.len;
+                for (; i < stop && PLAIN_INT(el = arr[i]); i++)
+                    d = put_int(d, SvIVX(el), SvUVX(el), SvIsUV(el) ? 1 : 0);
+                s->ob.len = (char *)d - s->ob.p;
+            } while (i < n && PLAIN_INT(AvARRAY(av)[i]));
+            if (i == n) break;
+        }
         s->fr[f].i = i;
         if (tied) {
             SV **svp = av_fetch(av, i, 0);
             el = keep(aTHX_ s, newSVsv(svp ? *svp : &PL_sv_undef));
-            emit(aTHX_ s, el, NULL, depth + 1);
+            emit(aTHX_ s, el, NULL, depth);
             continue;
         }
         el = AvARRAY(av)[i];
         if (!el) { NEED(s, 1); PUT(s, T_UNDEF); continue; }
-        if (STL_LIKELY((SvFLAGS(el) & (SVf_IOK | SVf_POK | SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) == SVf_IOK
-                       && SvREFCNT(el) == 1)) {
-            emit_sv_int(aTHX_ s, el);
-            continue;
-        }
-        emit(aTHX_ s, el, el, depth + 1);
+        if (emit_plain(aTHX_ s, el)) continue;
+        if (emit_plain_ref(aTHX_ s, el, depth)) continue;
+        emit(aTHX_ s, el, el, depth);
     }
     FR_POP(s);
 }
@@ -1124,12 +1548,20 @@ emit_av(pTHX_ enc_t *s, AV *av, int longform, uint64_t reg, IV depth)
         AvFILLp(snap) = n - 1;
         av = snap;
     }
-    if (!longform && n < 16) { NEED(s, 1); PUT(s, T_ARRAYREF_0 + n); }
+    /* the decoder enters ARRAYREF_n once, REFN and ARRAY twice */
+    if (!longform && n < 16) {
+        ENTER_E(s, depth + 1);
+        NEED(s, 1);
+        PUT(s, T_ARRAYREF_0 + n);
+        depth += 1;
+    }
     else {
+        ENTER_E(s, depth + 2);
         NEED(s, 1);
         PUT(s, T_REFN);
         if (reg) map_get(aTHX_ &s->refs, INT2PTR(void *, reg))->c = POS(s);
         put_tag_varint(aTHX_ s, T_ARRAY, n);
+        depth += 2;
     }
     emit_elements(aTHX_ s, av, n, tied, depth);
 }
@@ -1140,22 +1572,66 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
     int tied = is_tied((SV *)hv);
     SSize_t n, i, f;
     hkey *ks = NULL;
-    if (tied || s->o->sort_keys || GUARD(s)) ks = hash_entries(aTHX_ s, hv, s->o->sort_keys, &n);
+    HE *few[16];
+    SSize_t nfew = -1;
+    if (tied || s->o->sort_keys || GUARD(s)) {
+        if (!tied && !GUARD(s) && s->o->sort_keys == 1 && !SvMAGICAL((SV *)hv)
+            && (n = (SSize_t)HvUSEDKEYS(hv)) < 16)
+            nfew = few_sorted(aTHX_ hv, n, few);
+        if (nfew < 0) ks = hash_entries(aTHX_ s, hv, s->o->sort_keys, &n);
+    }
     else n = (SSize_t)HvUSEDKEYS(hv);
-    if (!longform && n < 16) { NEED(s, 1); PUT(s, T_HASHREF_0 + n); }
+    if (!longform && n < 16) {
+        ENTER_E(s, depth + 1);
+        NEED(s, 1);
+        PUT(s, T_HASHREF_0 + n);
+        depth += 1;
+    }
     else {
+        ENTER_E(s, depth + 2);
         NEED(s, 1);
         PUT(s, T_REFN);
         if (reg) map_get(aTHX_ &s->refs, INT2PTR(void *, reg))->c = POS(s);
         put_tag_varint(aTHX_ s, T_HASH, n);
+        depth += 2;
+    }
+    if (nfew >= 0) {
+        int shared = HvSHAREKEYS(hv) && !s->o->no_shared_hashkeys;
+        HE **arr0 = HvARRAY(hv);
+        STRLEN total = HvTOTALKEYS(hv);
+        f = fr_push(aTHX_ s, F_KEY);
+        for (i = 0; i < nfew; i++) {
+            HE *he = few[i];
+            SV *val = HeVAL(he);
+            s->fr[f].x = HeKEY(he); s->fr[f].n = HeKLEN(he); s->fr[f].utf8 = HeKUTF8(he) ? 1 : 0;
+            if (shared) emit_hek(aTHX_ s, HeKEY_hek(he));
+            else emit_key(aTHX_ s, HeKEY(he), HeKLEN(he), HeKUTF8(he) ? 1 : 0);
+            if (emit_plain(aTHX_ s, val)) continue;
+            if (!emit_plain_ref(aTHX_ s, val, depth)) emit(aTHX_ s, val, val, depth);
+            /* the value may have run Perl code (magic, overloading) */
+            if (STL_UNLIKELY(HvARRAY(hv) != arr0 || HvTOTALKEYS(hv) != total))
+                ENC_FAILS(s, "a hash changed while it was written");
+        }
+        FR_POP(s);
+        return;
     }
     if (ks) {
+        int shared = !tied && HvSHAREKEYS(hv) && !s->o->no_shared_hashkeys;
+        HE **arr0 = tied ? NULL : HvARRAY(hv);
+        STRLEN total = tied ? 0 : HvTOTALKEYS(hv);
         f = fr_push(aTHX_ s, F_KEY);
         for (i = 0; i < n; i++) {
             hkey *k = &ks[i];
             s->fr[f].x = k->raw; s->fr[f].n = k->rawlen; s->fr[f].utf8 = k->utf8;
-            emit_key(aTHX_ s, k->raw, k->rawlen, k->utf8);
-            emit(aTHX_ s, k->val, k->slot, depth + 1);
+            if (k->he && shared && !HeKWASUTF8(k->he)) emit_hek(aTHX_ s, HeKEY_hek(k->he));
+            else emit_key(aTHX_ s, k->raw, k->rawlen, k->utf8);
+            if (k->he && k->val == k->slot && emit_plain(aTHX_ s, k->val)) continue;
+            if (!(k->he && k->val == k->slot && emit_plain_ref(aTHX_ s, k->val, depth)))
+                emit(aTHX_ s, k->val, k->slot, depth);
+            /* entries held without a count (he): the value may have run Perl
+             * code (magic, overloading) that changed the hash under them */
+            if (STL_UNLIKELY(k->he && (HvARRAY(hv) != arr0 || HvTOTALKEYS(hv) != total)))
+                ENC_FAILS(s, "a hash changed while it was written");
         }
         FR_POP(s);
         klist_pop(s);
@@ -1163,9 +1639,14 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
     }
     {
         HE *he;
+        hwalk w;
+        SSize_t done = 0;
+        STRLEN total = HvTOTALKEYS(hv);
+        int shared = HvSHAREKEYS(hv) && !s->o->no_shared_hashkeys;
         f = fr_push(aTHX_ s, F_HE);
-        hv_iterinit(hv);
-        while ((he = hv_iternext(hv))) {
+        hw_start(aTHX_ &w, hv);
+        while ((he = hw_next(aTHX_ &w, hv))) {
+            done++;
             SV *val = HeVAL(he);
             s->fr[f].x = he;
             if (STL_UNLIKELY(HeKWASUTF8(he))) {
@@ -1176,14 +1657,16 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
                 emit_key(aTHX_ s, k->raw, k->rawlen, 1);
                 klist_pop(s);
             }
+            else if (shared) emit_hek(aTHX_ s, HeKEY_hek(he));
             else emit_key(aTHX_ s, HeKEY(he), HeKLEN(he), HeKUTF8(he) ? 1 : 0);
-            if ((SvFLAGS(val) & (SVf_IOK | SVf_POK | SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG)) == SVf_IOK && SvREFCNT(val) == 1) {
-                emit_sv_int(aTHX_ s, val);
-                continue;
-            }
-            emit(aTHX_ s, val, val, depth + 1);
+            if (emit_plain(aTHX_ s, val)) continue;
+            if (!emit_plain_ref(aTHX_ s, val, depth)) emit(aTHX_ s, val, val, depth);
+            /* the value may have run Perl code (magic, overloading) */
+            if (STL_UNLIKELY(!hw_intact(aTHX_ &w, hv, total)))
+                ENC_FAILS(s, "a hash changed while it was written");
         }
         FR_POP(s);
+        if (STL_UNLIKELY(done != n)) ENC_FAILS(s, "a hash changed while it was written");
     }
 }
 
@@ -1193,7 +1676,6 @@ static void
 emit(pTHX_ enc_t *s, SV *v, SV *slot, IV depth)
 {
     if (STL_UNLIKELY(SvGMAGICAL(v))) v = plain_value(aTHX_ s, v);
-    if (SvROK(v) && depth + 1 > s->o->maxd) fail_depth(aTHX_ s);
     if (slot) {
         if (may_repeat(aTHX_ slot) && !SvIMMORTAL(slot)) {
             stl_ent *e = map_get(aTHX_ &s->refs, slot);
@@ -1266,15 +1748,20 @@ emit_value(pTHX_ enc_t *s, SV *v, IV depth)
             emit_big(aTHX_ s, v);
             return;
         }
-        if (SvTYPE(rv) == SVt_REGEXP) {
+        if (SvTYPE(rv) == SVt_REGEXP && !s->o->sereal) {
             if (weak) ENC_FAILS(s, "a weak reference to a regexp cannot stay weak");
-            if (!(f & CI_REGEXP) && !s->o->no_bless) emit_class(aTHX_ s, ce, stash, T_OBJECT, T_OBJECTV);
+            if (!(f & CI_REGEXP) && !s->o->no_bless) {
+                ENTER_E(s, depth + 1);
+                emit_class(aTHX_ s, ce, stash, T_OBJECT, T_OBJECTV);
+            }
             emit_regexp(aTHX_ s, v);
             return;
         }
     }
     kind = ref_kind(aTHX_ rv);
+    if (!kind && SvTYPE(rv) == SVt_REGEXP && s->o->sereal) kind = 4;    /* Sereal: REFN REGEXP */
     if (kind == 3 && (rv == &PL_sv_undef || rv == &PL_sv_yes || rv == &PL_sv_no)) {
+        ENTER_E(s, depth + weak + 1);
         if (weak) { NEED(s, 1); PUT(s, T_WEAKEN); }
         NEED(s, 2);
         PUT(s, T_REFN);
@@ -1313,6 +1800,8 @@ emit_value(pTHX_ enc_t *s, SV *v, IV depth)
         if (!e) { key = (uint64_t)PTR2UV(rv); e = map_get(aTHX_ &s->refs, rv); }
         if (!(e->a & EF_STRONG)) weak_pending(aTHX_ s, rv);
         e = stl_map_find(&s->refs, key);
+        depth += 1;
+        ENTER_E(s, depth);
     }
     else if (e) e->a |= EF_STRONG;
     if (e && e->c) {
@@ -1325,13 +1814,16 @@ emit_value(pTHX_ enc_t *s, SV *v, IV depth)
         if (frozen) {
             SSize_t fi;
             SSize_t n = AvFILLp(frozen) + 1;
+            int shortf = n < 16 && !s->o->canonical_refs && !key && !s->o->sereal;    /* Sereal: REFN ARRAY */
             emit_class(aTHX_ s, ce, stash, T_OBJECT_FREEZE, T_OBJECTV_FREEZE);
             fi = fr_push(aTHX_ s, F_FREEZE);
             PERL_UNUSED_VAR(fi);
-            if (depth + 2 > s->o->maxd) fail_depth(aTHX_ s);
+            /* OBJECT_FREEZE, then ARRAYREF_n or REFN ARRAY */
+            depth += shortf ? 2 : 3;
+            ENTER_E(s, depth);
             /* met again: the object is the array of its FREEZE results,
              * as in Sereal; the OBJECT_FREEZE tag is the slot holding it */
-            if (n < 16 && !s->o->canonical_refs && !key) { NEED(s, 1); PUT(s, T_ARRAYREF_0 + n); }
+            if (shortf) { NEED(s, 1); PUT(s, T_ARRAYREF_0 + n); }
             else {
                 NEED(s, 1);
                 PUT(s, T_REFN);
@@ -1342,22 +1834,31 @@ emit_value(pTHX_ enc_t *s, SV *v, IV depth)
                 }
                 put_tag_varint(aTHX_ s, T_ARRAY, n);
             }
-            emit_elements(aTHX_ s, frozen, n, 0, depth + 1);
+            emit_elements(aTHX_ s, frozen, n, 0, depth);
             FR_POP(s);
             if (key) stl_map_find(&s->refs, key)->a &= ~EF_THAWING;
             return;
         }
         emit_class(aTHX_ s, ce, stash, T_OBJECT, T_OBJECTV);
+        depth += 1;    /* checked with what follows */
     }
     switch (kind) {
     case 1:
         emit_av(aTHX_ s, (AV *)rv, key || s->o->canonical_refs, key, depth);
+        return;
+    case 4:
+        ENTER_E(s, depth + 1);
+        NEED(s, 1);
+        PUT(s, T_REFN);
+        if (key) stl_map_find(&s->refs, key)->c = POS(s);
+        emit_regexp(aTHX_ s, v);
         return;
     case 2:
         emit_hv(aTHX_ s, (HV *)rv, key || s->o->canonical_refs, key, depth);
         return;
     case 3: {
         SSize_t fi;
+        ENTER_E(s, depth + 1);
         NEED(s, 1);
         PUT(s, T_REFN);
         if (key) stl_map_find(&s->refs, key)->c = POS(s);
@@ -1410,17 +1911,22 @@ r_exact_double(pTHX_ enc_t *s, double x)
 }
 
 static void
-r_float(pTHX_ enc_t *s, NV nv)
+r_float(pTHX_ enc_t *s, NV nv, IV depth)
 {
     double x = (double)nv;
     if (x != x) R_FAILS(s, "NaN");
     if (x == (double)NV_INF) { NEED(s, 1); PUT(s, R_POS_INF); return; }
     if (x == -(double)NV_INF) { NEED(s, 1); PUT(s, R_NEG_INF); return; }
     if (x == 0 && signbit(x)) {
-        SV *m = sv_2mortal(newSVpvs("Steriol: rud1 has one zero: the f64 -0.0 is written as 0, without its sign, at "));
-        path_cat(aTHX_ s, m);
-        carp_carp(aTHX_ m);
+        /* no rational has a sign: a DOUBLE, with its sign (dropping it is
+         * the rud1 reader's business) */
+        static const unsigned char nz[9] = { T_DOUBLE, 0, 0, 0, 0, 0, 0, 0, 0x80 };
+        NEED(s, 9);
+        memcpy(s->ob.p + s->ob.len, nz, 9);
+        s->ob.len += 9;
+        return;
     }
+    ENTER_E(s, depth + 1);    /* TYPED */
     NEED(s, 6);
     PUT(s, R_TYPED);
     PUT(s, T_STR_UTF8);
@@ -1469,6 +1975,7 @@ r_object(pTHX_ enc_t *s, SV *v, SV *rv, HV *stash, IV depth)
         SV *args = hv_field(aTHX_ rv, "args");
         AV *av = SvROK(args) && SvTYPE(SvRV(args)) == SVt_PVAV ? (AV *)SvRV(args) : NULL;
         SSize_t i, n = av ? av_len(av) + 1 : 0, fi;
+        ENTER_E(s, depth + 1);
         NEED(s, 1);
         PUT(s, R_EXACT);
         put_varint(aTHX_ s, (uint64_t)SvUV(hv_field(aTHX_ rv, "op")));
@@ -1483,6 +1990,7 @@ r_object(pTHX_ enc_t *s, SV *v, SV *rv, HV *stash, IV depth)
         return;
     }
     if (f & CI_TYPED) {
+        ENTER_E(s, depth + 1);
         NEED(s, 1);
         PUT(s, R_TYPED);
         r_str(aTHX_ s, hv_field(aTHX_ rv, "type"));
@@ -1493,12 +2001,14 @@ r_object(pTHX_ enc_t *s, SV *v, SV *rv, HV *stash, IV depth)
     }
     if (f & CI_STATE) {
         SV *o = hv_field(aTHX_ rv, "origin"), *mid = hv_field(aTHX_ rv, "message_id");
+        ENTER_E(s, depth + 1);
         NEED(s, 1);
         PUT(s, R_STATE);
         r_str(aTHX_ s, hv_field(aTHX_ rv, "name"));
         if (SvTRUE(o) && SvROK(o) && SvTYPE(SvRV(o)) == SVt_PVAV) {
             AV *oa = (AV *)SvRV(o);
             SV **f0 = av_fetch(oa, 0, 0), **f1 = av_fetch(oa, 1, 0), **f2 = av_fetch(oa, 2, 0);
+            ENTER_E(s, depth + 2);    /* the origin array in the STATE */
             NEED(s, 1);
             PUT(s, T_ARRAYREF_0 + 3);
             r_str(aTHX_ s, f0 ? *f0 : &PL_sv_undef);
@@ -1567,6 +2077,7 @@ r_emit_ref(pTHX_ enc_t *s, SV *v, SV *rv, IV depth)
         AV *av = (AV *)rv;
         int tied = is_tied(rv);
         SSize_t i, n = tied ? av_len(av) + 1 : AvFILLp(av) + 1, fi;
+        ENTER_E(s, depth + 1);
         if (n < 16) { NEED(s, 1); PUT(s, T_ARRAYREF_0 + n); }
         else put_tag_varint(aTHX_ s, T_ARRAY, n);
         fi = fr_push(aTHX_ s, F_IDX);
@@ -1589,6 +2100,7 @@ r_emit_ref(pTHX_ enc_t *s, SV *v, SV *rv, IV depth)
     case 2: {
         SSize_t n, i, fi;
         hkey *ks = hash_entries(aTHX_ s, (HV *)rv, 2, &n);
+        ENTER_E(s, depth + 1);
         if (n < 16) { NEED(s, 1); PUT(s, T_HASHREF_0 + n); }
         else put_tag_varint(aTHX_ s, T_HASH, n);
         fi = fr_push(aTHX_ s, F_KEY);
@@ -1627,7 +2139,7 @@ r_emit(pTHX_ enc_t *s, SV *v, IV depth)
         if (SvVOK(v)) R_FAILS(s, "a v-string");
         if ((f & (SVf_IOK | SVf_NOK)) && !(f & SVf_POK)) {
             if (f & SVf_IOK) emit_sv_int(aTHX_ s, v);
-            else r_float(aTHX_ s, SvNVX(v));
+            else r_float(aTHX_ s, SvNVX(v), depth);
             return;
         }
         {
@@ -1637,7 +2149,6 @@ r_emit(pTHX_ enc_t *s, SV *v, IV depth)
         }
         return;
     }
-    if (depth + 1 > s->o->maxd) fail_depth(aTHX_ s);
     if (SvWEAKREF(v)) R_FAILS(s, "a weak reference");
     rv = SvRV(v);
     if (may_repeat(aTHX_ rv)) {
@@ -1676,7 +2187,7 @@ static SV *
 encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
 {
     enc_t *s, *h;
-    SV *out = sv_2mortal(newSV(64));
+    SV *out = sv_2mortal(newSV(o->hint > 64 ? o->hint : 64));
     SV *hout = NULL;
     ENTER;
     Newxz(h, 1, enc_t);
@@ -1698,9 +2209,15 @@ encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
     }
     enc_init(aTHX_ s, o, out);
     NEED(s, 16);
-    memcpy(s->ob.p, "=\xF3tl\x01", 5);
-    s->ob.p[5] = (char)o->page;
-    s->ob.len = 6;
+    if (o->sereal) {
+        memcpy(s->ob.p, "=\xF3rl\x07", 5);    /* Sereal 7: no page byte */
+        s->ob.len = 5;
+    }
+    else {
+        memcpy(s->ob.p, "=\xF3tl\x01", 5);
+        s->ob.p[5] = (char)o->page;
+        s->ob.len = 6;
+    }
     if (hout) {
         STRLEN hn = SvCUR(hout);
         put_varint(aTHX_ s, (uint64_t)hn + 1);
@@ -1714,6 +2231,9 @@ encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
     enc_body(aTHX_ s, data);
     SvCUR_set(out, s->ob.len);
     *SvEND(out) = '\0';
+    /* one buffer for documents of a size; a much smaller one gives the rest back */
+    ((enc_opt *)o)->hint = s->ob.len + s->ob.len / 8 + 16;
+    if (SvLEN(out) > 2 * s->ob.len + 4096) SvPV_shrink_to_cur(out);
     LEAVE;
     return out;
 }
@@ -1726,6 +2246,7 @@ typedef struct {
     U32 magic;
     int refuse_objects, no_bless, no_thaw, ordered, ordered_set, set_readonly, set_readonly_scalars;
     int incremental, threads;
+    int validate_utf8;
     IV  maxd, max_hash, max_array, max_string;
 } dec_opt;
 
@@ -1739,6 +2260,8 @@ typedef struct {
     const unsigned char *buf, *p, *end;   /* buf: the document's first byte */
     const unsigned char *base;            /* the body's first item */
     int                  rud1, ordered, plain;
+    int                  vutf8;     /* check text strings: rud1 page or validate_utf8 */
+    int                  sereal;    /* a Sereal document: its protocol version (2 to 7) */
     IV                   depth;
     stl_map              tracked;   /* offset => kind (a), SV (p) */
     unsigned char       *sbits;     /* a bit per body byte: a string item starts here */
@@ -1849,7 +2372,11 @@ rd_varint(pTHX_ dec_t *s, int *big)
     int r = stl_varint_get(&s->p, s->end, &v);
     *big = 0;
     if (STL_LIKELY(r == STL_VI_OK)) return v;
-    if (r == STL_VI_BIG) { *big = 1; return 0; }
+    if (r == STL_VI_BIG) {
+        if (s->sereal) DFAILS(s, start, "a varint above 64 bits (Sereal's limit)");
+        *big = 1;
+        return 0;
+    }
     if (r == STL_VI_TRUNCATED) DFAILS(s, start, "truncated varint");
     DFAILS(s, start, "overlong varint");
     return 0;
@@ -1930,7 +2457,7 @@ rd_string(pTHX_ dec_t *s, int t, const unsigned char *at, const unsigned char **
         *utf8 = t == T_STR_UTF8;
     }
     *pp = rd_bytes(aTHX_ s, *n, "string");
-    if (*utf8) check_utf8(aTHX_ s, *pp, *n);
+    if (*utf8 && s->vutf8) check_utf8(aTHX_ s, *pp, *n);
     s->sbits[(off - 1) >> 3] |= (unsigned char)(1u << ((off - 1) & 7));
 }
 
@@ -1955,17 +2482,28 @@ copy_string(pTHX_ dec_t *s, const unsigned char *at, const unsigned char **pp, s
     *pp = p;
 }
 
-/* A string where a name or key is expected: a string tag or a COPY. */
+/* A string where a name or key is expected: a string tag or a COPY. Flags:
+ * SI_UTF8 only STR_UTF8 will do; SI_TEXT text whose UTF-8 is checked only
+ * when text strings are (a hash key). A name (a class, a regexp's pattern
+ * or modifiers) is always checked: Perl compiles or looks it up. */
+#define SI_UTF8 1
+#define SI_TEXT 2
 static void
-string_item(pTHX_ dec_t *s, const char *what, int utf8_only, const unsigned char **pp, size_t *n, int *utf8)
+string_item(pTHX_ dec_t *s, const char *what, int flags, const unsigned char **pp, size_t *n, int *utf8)
 {
     const unsigned char *at = s->p;
     int tag = rd_byte(aTHX_ s);
-    if (tag & T_TRACK) DFAIL(s, at, "a tracked %s", what);
+    /* the track flag is allowed and has no effect (as in Sereal): REFP and
+     * ALIAS cannot refer to a name or key, COPY and OBJECTV need no flag */
+    if (tag & T_TRACK) {
+        if (s->rud1) DFAILS(s, at, "the rud1 page has no tracked items");
+        tag &= 0x7f;
+    }
     if (tag == T_COPY) copy_string(aTHX_ s, at, pp, n, utf8);
     else if (tag == T_BINARY || tag == T_STR_UTF8 || tag >= T_SHORT_BINARY) rd_string(aTHX_ s, tag, at, pp, n, utf8);
     else DFAIL(s, at, "the %s is not a string", what);
-    if (utf8_only && !*utf8) DFAIL(s, at, "the %s is not a STR_UTF8 string", what);
+    if ((flags & SI_UTF8) && !*utf8) DFAIL(s, at, "the %s is not a STR_UTF8 string", what);
+    if (*utf8 && !s->vutf8 && !(flags & SI_TEXT)) check_utf8(aTHX_ s, *pp, *n);
 }
 
 static SV *
@@ -2148,7 +2686,7 @@ hash(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase
         HV *into = kav ? ihv : hv;
         STRLEN before;
         I32 klen;
-        string_item(aTHX_ s, "hash key", s->rud1, &kp, &kn, &utf8);
+        string_item(aTHX_ s, "hash key", (s->rud1 ? SI_UTF8 : 0) | SI_TEXT, &kp, &kn, &utf8);
         if (kn > I32_MAX) croak("Steriol: a hash key of %" UVuf " bytes is longer than Perl's hash keys", (UV)kn);
         klen = utf8 ? -(I32)kn : (I32)kn;
         before = HvTOTALKEYS(into);
@@ -2170,6 +2708,25 @@ hash(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase
         }
     }
     LEAVE_D(s);
+}
+
+static SV *pp_helper(pTHX_ dec_t *s, const char *name, SV **args, int nargs, const unsigned char *at);
+
+/* A REGEXP's pattern and modifiers: $slot becomes the qr// reference. */
+static void
+regexp_item(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
+{
+    const unsigned char *p;
+    size_t n;
+    int utf8;
+    SV *args[2], *re;
+    string_item(aTHX_ s, "regexp pattern", 0, &p, &n, &utf8);
+    args[0] = sv_2mortal(str_sv(aTHX_ p, n, utf8));
+    string_item(aTHX_ s, "regexp modifiers", 0, &p, &n, &utf8);
+    args[1] = sv_2mortal(str_sv(aTHX_ p, n, utf8));
+    re = pp_helper(aTHX_ s, "Steriol::Decoder::PP::_regexp_of", args, 2, at);
+    sv_setsv(slot, re);
+    SvREFCNT_dec(re);
 }
 
 static void
@@ -2195,6 +2752,14 @@ refn(pTHX_ dec_t *s, SV *slot)
             uint64_t n = rd_count(aTHX_ s, "hash count", LEFT(s) / 2);
             hash(aTHX_ s, slot, n, nat, base);
         }
+        return;
+    }
+    if (nt == T_REGEXP && s->sereal) {    /* Sereal: the REGEXP is the referent */
+        s->p++;
+        if (next & T_TRACK) pk_push(aTHX_ s, OFF(s, nat));
+        regexp_item(aTHX_ s, slot, nat);
+        for (k = base; k < s->npk; k++) track(aTHX_ s, s->pk[k], slot, K_VALUE);
+        s->npk = base;
         return;
     }
     if (nt == T_CANON_UNDEF || nt == T_TRUE || nt == T_FALSE) {
@@ -2295,7 +2860,8 @@ thaw(pTHX_ dec_t *s, SV *slot, SV *cls, AV *args, const unsigned char *at)
         PUSHMARK(SP);
         EXTEND(SP, n + 2);
         PUSHs(cls);
-        mPUSHp("Steriol", 7);
+        if (s->sereal) mPUSHp("Sereal", 6);
+        else mPUSHp("Steriol", 7);
         for (i = 0; i < n; i++) PUSHs(AvARRAY(args)[i] ? AvARRAY(args)[i] : &PL_sv_undef);
         PUTBACK;
         cnt = call_method("THAW", G_SCALAR | G_EVAL);
@@ -2482,7 +3048,7 @@ r_typed(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
     size_t kn;
     int utf8, k, f64;
     SV *v;
-    string_item(aTHX_ s, "type name", 1, &kp, &kn, &utf8);
+    string_item(aTHX_ s, "type name", SI_UTF8, &kp, &kn, &utf8);
     if (!kn) DFAILS(s, at, "an empty type name");
     f64 = kn == 3 && memEQ(kp, "f64", 3);
     enter(aTHX_ s, at);
@@ -2530,7 +3096,7 @@ r_state(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
     size_t kn;
     int utf8, k;
     SV *args[4], *st;
-    string_item(aTHX_ s, "state name", 1, &kp, &kn, &utf8);
+    string_item(aTHX_ s, "state name", SI_UTF8, &kp, &kn, &utf8);
     args[0] = hold(aTHX_ s);
     set_string(aTHX_ args[0], kp, kn, 1);
     enter(aTHX_ s, at);
@@ -2563,7 +3129,7 @@ r_packed(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
     SV **svp = NULL, **szp = NULL;
     UV size;
     uint64_t n;
-    string_item(aTHX_ s, "packed element type", 1, &kp, &kn, &utf8);
+    string_item(aTHX_ s, "packed element type", SI_UTF8, &kp, &kn, &utf8);
     if (types && kn <= I32_MAX) svp = hv_fetch(types, (const char *)kp, -(I32)kn, 0);
     if (!svp || !SvROK(*svp) || SvTYPE(SvRV(*svp)) != SVt_PVAV
         || !(szp = av_fetch((AV *)SvRV(*svp), 1, 0)) || !(size = SvUV(*szp)))
@@ -2802,7 +3368,11 @@ item_(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
         return (SV *)e->p;
     }
     case T_WEAKEN:
-        if (s->p < s->end && (*s->p & 0x7f) == T_WEAKEN) DFAILS(s, at, "WEAKEN of a WEAKEN");
+        {   /* PAD bytes belong to the item after them */
+            const unsigned char *q = s->p;
+            while (q < s->end && (*q & 0x7f) == T_PAD) q++;
+            if (q < s->end && (*q & 0x7f) == T_WEAKEN) DFAILS(s, at, "WEAKEN of a WEAKEN");
+        }
         enter(aTHX_ s, at);
         item(aTHX_ s, slot, 0, s->npk);
         LEAVE_D(s);
@@ -2861,20 +3431,9 @@ item_(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
         unhold(aTHX_ s, 1);
         return NULL;
     }
-    case T_REGEXP: {
-        const unsigned char *p;
-        size_t n;
-        int utf8;
-        SV *args[2], *re;
-        string_item(aTHX_ s, "regexp pattern", 0, &p, &n, &utf8);
-        args[0] = sv_2mortal(str_sv(aTHX_ p, n, utf8));
-        string_item(aTHX_ s, "regexp modifiers", 0, &p, &n, &utf8);
-        args[1] = sv_2mortal(str_sv(aTHX_ p, n, utf8));
-        re = pp_helper(aTHX_ s, "Steriol::Decoder::PP::_regexp_of", args, 2, at);
-        sv_setsv(slot, re);
-        SvREFCNT_dec(re);
+    case T_REGEXP:
+        regexp_item(aTHX_ s, slot, at);
         return NULL;
-    }
     case T_CANON_UNDEF:
         return NULL;
     case T_TRUE:  sv_setsv(slot, &PL_sv_yes); return NULL;
@@ -2928,7 +3487,7 @@ dec_body(pTHX_ dec_t *s, const unsigned char *start, const unsigned char *end, i
     s->depth = 0;
     s->plain = 0;
     if (start >= end) DFAILS(s, start, "empty document body");
-    if (!s->rud1) declarations(aTHX_ s);
+    if (!s->rud1 && (!s->sereal || s->sereal >= 7)) declarations(aTHX_ s);
     s->base = s->p;
     s->sbits = (unsigned char *)calloc((size_t)(end - s->base) / 8 + 1, 1);
     if (!s->sbits) stl_nomem();
@@ -2941,7 +3500,8 @@ dec_body(pTHX_ dec_t *s, const unsigned char *start, const unsigned char *end, i
     for (i = 0; i < s->nweak; i++) {
         SV *w = s->weak[i];
         if (!SvWEAKREF(w)) sv_rvweaken(w);
-        if (!SvOK(w)) DFAILS(s, s->weakat[i], "a weak reference whose referent nothing else in the document holds");
+        if (!SvOK(w) && !s->sereal)    /* Sereal leaves undef there */
+            DFAILS(s, s->weakat[i], "a weak reference whose referent nothing else in the document holds");
     }
     *stop = (size_t)(s->p - s->buf);
     SvREFCNT_inc_simple_void_NN(root);
@@ -2963,18 +3523,27 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
     dec_t *s;
     const unsigned char *p = buf, *end = buf + len, *sstart;
     uint64_t slen;
-    int page, bits = 0;
+    int page, bits = 0, sereal = 0;
     *data = *header = NULL;
     *consumed = 0;
-    if (len < 6 || memcmp(buf, "=\xF3tl\x01", 5)) return DEC_HANDOFF;
-    page = buf[5];
-    if (page != PAGE_PERL && page != PAGE_RUD1) return DEC_HANDOFF;
-    p = buf + 6;
+    if (len < 6) return DEC_HANDOFF;
+    if (!memcmp(buf, "=\xF3tl\x01", 5)) {
+        page = buf[5];
+        if (page != PAGE_PERL && page != PAGE_RUD1) return DEC_HANDOFF;
+        p = buf + 6;
+    }
+    else if ((!memcmp(buf, "=\xF3rl", 4) && buf[4] >= 3 && buf[4] <= 7) || !memcmp(buf, "=srl\x02", 5)) {
+        /* Sereal, raw, protocol 2 to 7 (1 counts its offsets otherwise) */
+        sereal = buf[4];
+        page = PAGE_PERL;
+        p = buf + 5;
+    }
+    else return DEC_HANDOFF;
     if (stl_varint_get(&p, end, &slen) != STL_VI_OK || slen > (uint64_t)(end - p)) return DEC_HANDOFF;
     sstart = p;
     if (slen) {
         bits = *p;
-        if ((bits & 0xfe) || (!(bits & 1) && slen > 1)) return DEC_HANDOFF;
+        if (!sereal && ((bits & 0xfe) || (!(bits & 1) && slen > 1))) return DEC_HANDOFF;
     }
     ENTER;
     Newxz(s, 1, dec_t);
@@ -2983,6 +3552,8 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
     s->o = o;
     s->buf = buf;
     s->rud1 = page == PAGE_RUD1;
+    s->sereal = sereal;
+    s->vutf8 = s->rud1 || o->validate_utf8;
     s->ordered = o->ordered_set ? o->ordered : s->rud1;
     if (slen && (bits & 1) && want_header) {
         size_t stop;
@@ -3115,6 +3686,7 @@ _enc_opts(SV *self)
     o.warn_unknown = opt_iv(aTHX_ hv, "warn_unknown", 0);
     o.maxd = opt_iv(aTHX_ hv, "max_recursion_depth", 10000);
     o.chunk = (UV)opt_iv(aTHX_ hv, "chunk_size", 1048576);
+    o.sereal = opt_true(aTHX_ hv, "sereal");
     svp = hv_fetchs(hv, "threads", 0);
     o.threads = resolve_threads(aTHX_ svp ? *svp : NULL);
     RETVAL = newSVpvn((const char *)&o, sizeof o);
@@ -3141,6 +3713,7 @@ _dec_opts(SV *self)
     o.set_readonly = opt_true(aTHX_ hv, "set_readonly");
     o.set_readonly_scalars = opt_true(aTHX_ hv, "set_readonly_scalars");
     o.incremental = opt_true(aTHX_ hv, "incremental");
+    o.validate_utf8 = opt_true(aTHX_ hv, "validate_utf8");
     o.maxd = opt_iv(aTHX_ hv, "max_recursion_depth", 10000);
     o.max_hash = opt_iv(aTHX_ hv, "max_num_hash_entries", 0);
     o.max_array = opt_iv(aTHX_ hv, "max_num_array_entries", 0);
