@@ -112,6 +112,54 @@ for my $e (@enc) {
     is_deeply($back, [ 'v', [ 0, 1, 2 ], { a => 1, b => 2 } ], "tied values decoded ($n)");
 }
 
+# A caller's each() on a hash goes on where it was, on both backends: a
+# magical hash (%ENV), a restricted one with deleted keys, a tied one
+# (Tie::StdHash keeps its place in its own hash), and a plain one with a
+# key Perl stored as Latin-1 from text (which the PP code reads with
+# keys()); also when the current entry was deleted before encoding.
+{
+    require Hash::Util;
+    require Tie::Hash;
+    my @ec = ([ default => $enc[0] ], [ PP => $enc[1] ],
+        [ 'default, canonical' => Steriol::Encoder->new({ canonical => 1 }) ],
+        [ 'PP, canonical' => Steriol::Encoder::PP->new({ canonical => 1 }) ]);
+    local %ENV = map { ($_ => 1) } 'a' .. 'j';
+    my %r = map { ($_ => 1) } 'a' .. 'l';
+    Hash::Util::lock_keys(%r);
+    delete @r{qw(k l)};
+    tie my %t, 'Tie::StdHash';
+    %t = map { ($_ => [$_]) } 'a' .. 'j';
+    my $l1 = "\xe9";
+    utf8::upgrade($l1);
+    my %l = map { ($_ => 1) } 'a' .. 'i', $l1;
+    for my $c ([ '%ENV' => \%ENV ], [ restricted => \%r ], [ tied => \%t ], [ 'a Latin-1 key' => \%l ]) {
+        my ($name, $h) = @$c;
+        for my $ec (@ec) {
+            my ($en, $e) = @$ec;
+            my ($n, @seen) = (0);
+            keys %$h;
+            while (my ($k) = each %$h) {
+                push @seen, $k;
+                last if ++$n > 30;
+                $e->encode($h);
+            }
+            is(join(',', sort @seen), join(',', sort keys %$h), "each() goes on: $name ($en)");
+        }
+    }
+    for my $ec (@ec[0, 1]) {
+        my ($en, $e) = @$ec;
+        local %ENV = map { ($_ => 1) } 'a' .. 'j';
+        my $n = 0;
+        keys %ENV;
+        while (my ($k) = each %ENV) {
+            last if ++$n > 30;
+            delete $ENV{$k};
+            $e->encode(\%ENV);
+        }
+        is($n, 10, "each() goes on when its entry was deleted before encoding: %ENV ($en)");
+    }
+}
+
 # One large structure, its bytes pinned (canonical, so the order is fixed).
 {
     my %big = map {

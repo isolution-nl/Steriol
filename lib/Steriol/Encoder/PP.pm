@@ -50,6 +50,9 @@ sub new ($class, $opt = undef) {
         my $p = $self{plugin} // 'perl';
         Carp::croak("Steriol: a Sereal document has only the Perl page (plugin '$p')")
             unless $p eq 'perl' || $p eq '0';
+        # Sereal refuses the two together (found by testing Sereal::Encoder 7.012)
+        Carp::croak(q(Steriol: no_bless_objects and freeze_callbacks are mutually exclusive under format => 'sereal'))
+            if $self{no_bless_objects} && $self{freeze_callbacks};
         $self{sereal} = 1;
     }
     my $plugin = $self{plugin} // 'perl';
@@ -227,7 +230,7 @@ sub _hash_entries ($s, $h) {
             }
             return @e;
         }
-        for my $k (keys %$h) {
+        for my $k (_iter_keys($h)) {
             my $v = $h->{$k};
             push @{ $s->{keep} }, \$v;
             push @e, [ $k, $v, undef, 0, ref $v ? 2 : 0, 0 ];
@@ -250,16 +253,34 @@ sub _hash_entries ($s, $h) {
 # deleted keys) in keys()' order. Hash::Util::bucket_array gives a key that
 # Perl stored as Latin-1 from text as bytes; only keys() spells it as text,
 # so a hash with a byte key above ASCII is read with keys() too, then put
-# in bucket order. keys() resets the iterator: in pure Perl there is no
-# other way to these hashes (the C code keeps the iterator for all).
+# in bucket order. Both go through _iter_keys, which puts the iterator back.
 sub _bucket_keys ($h) {
     my $q = _quiet_keys($h);
     return @$q if $q && !grep { !utf8::is_utf8($_) && /[\x80-\xff]/ } @$q;
-    my @k = keys %$h;
+    my @k = _iter_keys($h);
     return @k unless $q;
     my (%at, $i);
     $at{$_} = $i++ for @$q;
     return sort { $at{$a} <=> $at{$b} } @k;
+}
+
+# The keys of a hash read through its iterator (keys(), which resets it),
+# with a caller's each() put back where it was. Pure Perl cannot read the
+# iterator's place, so it is found: the keys each() has still to give are
+# counted first (to the end, which resets it too), then after keys() the
+# iterator is moved on past the others again. A hash not changed meanwhile
+# gives its keys in the same order each time (Perl keeps the traversal
+# order of an iteration until a key is added), so each() goes on with the
+# key it would have given; one whose current entry was deleted, with the
+# next. Used for magical hashes (%ENV, tied), hashes with placeholders, the
+# Latin-1 key case of _bucket_keys. The C code keeps the iterator itself,
+# and replays it in the same way only for a tied hash.
+sub _iter_keys ($h) {
+    my $left = 0;
+    $left++ while defined scalar each %$h;
+    my @k = keys %$h;
+    scalar each %$h for 1 .. @k - $left;
+    return @k;
 }
 
 # The keys of a plain hash in bucket order, good for fetching, without
@@ -328,7 +349,7 @@ sub _weak_targets ($s, $v, $seen) {
         my $t = tied %$v;
         return if $t && ref $t ne 'Steriol::Hash::Ordered';
         my $h = $t ? $t->{v} : $v;
-        for my $k (@{ _quiet_keys($h) // [ keys %$h ] }) {
+        for my $k (@{ _quiet_keys($h) // [ _iter_keys($h) ] }) {
             $s->{weak}{ refaddr $h->{$k} } = 1 if isweak($h->{$k});
             _weak_targets($s, $h->{$k}, $seen);
         }

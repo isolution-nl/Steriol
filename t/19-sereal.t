@@ -64,6 +64,11 @@ for my $e (@enc) {
     like($e4, qr/a Sereal document has only the Perl page/, "$b: no rud1 page in Sereal");
     my $e5 = eval { $class->new({ format => 'json' }); 1 } ? '' : $@;
     like($e5, qr/format is 'steriol' or 'sereal'/, "$b: unknown format");
+    my $e6 = eval { $class->new({ format => 'sereal', no_bless_objects => 1, freeze_callbacks => 1 }); 1 } ? '' : $@;
+    like($e6, qr/no_bless_objects and freeze_callbacks are mutually exclusive/, "$b: no_bless_objects with freeze_callbacks refused, as in Sereal");
+    ok(eval { $class->new({ format => 'sereal', no_bless_objects => 1, freeze_callbacks => 0 }); $class->new({ format => 'sereal', no_bless_objects => 0, freeze_callbacks => 1 }); 1 },
+        "$b: either alone is fine under format => 'sereal'");
+    ok(eval { $class->new({ no_bless_objects => 1, freeze_callbacks => 1 }); 1 }, "$b: both together are fine for a Steriol document");
 }
 is(unpack('H*', encode_sereal([ 1, 2 ])), '3df3726c0700420102', 'encode_sereal');
 is(looks_like_sereal(encode_sereal([1])), 7, 'looks_like_sereal');

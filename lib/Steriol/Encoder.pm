@@ -120,7 +120,8 @@ The same as C<croak_on_bless>, under the name the decoder uses too.
 =item C<no_bless_objects>
 
 Write objects as the plain data inside them, without their class (and
-without calling C<FREEZE>).
+without calling C<FREEZE>). Under C<< format => 'sereal' >> it excludes
+C<freeze_callbacks>, as in Sereal: the two together are an error.
 
 =item C<freeze_callbacks>
 
@@ -155,10 +156,10 @@ A magical hash such as C<%ENV>, or a restricted hash with deleted keys,
 goes in the order of C<keys>, as in Sereal.
 
 A running C<each> on a hash goes on undisturbed when the hash is
-written, whatever the options. The PP backend can keep it only for a
-plain hash whose keys are ASCII or text (with a byte key above ASCII,
-or for a magical or restricted hash, it reads the keys with C<keys>,
-which starts C<each> afresh): pure Perl has no other way to them.
+written, whatever the options, on both backends: a magical, restricted
+or tied hash too, whose keys come through its iterator (the place of
+C<each> is found and put back; a tied hash is assumed to give its keys
+in the same order each time it is not changed).
 
 =item C<canonical_refs>
 

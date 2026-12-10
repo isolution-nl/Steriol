@@ -289,8 +289,7 @@ package Counted {
 }
 
 # Encoding a plain hash leaves a caller's each() where it was (both
-# backends; PP also for a key Perl stored as Latin-1 from text, which only
-# keys() spells as text, resets it: see Steriol::Encoder's sort_keys).
+# backends; magical, tied and Latin-1 key hashes in t/16-robust.t).
 for my $o ({}, { canonical => 1 }, { freeze_callbacks => 1 }) {
     my %h = map { ("k$_" => [$_]) } 1 .. 200;
     my $n = 0;

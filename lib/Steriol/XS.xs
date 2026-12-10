@@ -92,9 +92,14 @@ stl_nomem(void)
     croak("Steriol: out of memory");
 }
 
-/* Per-interpreter state (ithreads): the counters of Steriol::XS->stats. */
+/* Per-interpreter state (ithreads): the counters of Steriol::XS->stats,
+ * and the keys of the object fields read and written on every call. */
 #define MY_CXT_KEY "Steriol::XS::_guts" XS_VERSION
-typedef struct { IV enc_handoff, enc_error, dec_handoff, dec_error; } my_cxt_t;
+typedef struct {
+    IV  enc_handoff, enc_error, dec_handoff, dec_error;
+    SV *k_xs, *k_consumed;    /* shared keys: their hashes made once */
+    void *dec_spare;          /* a decoder state to reuse (dec_t) */
+} my_cxt_t;
 START_MY_CXT
 #define STAT_INC(f) STMT_START { dMY_CXT; MY_CXT.f++; } STMT_END
 
@@ -1064,12 +1069,21 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
             return ks;
         }
         {
-            /* a generic tie: the keys, then a copy of each value */
+            /* a generic tie: the keys, then a copy of each value. The keys
+             * come through the tie's iterator, which may keep its place
+             * itself (Tie::StdHash does): a caller's each() is put back by
+             * replaying it, as in the PP code (_iter_keys): the keys it has
+             * still to give are counted, then after the walk the iterator
+             * is moved on past the others again */
             AV *kav = (AV *)keep(aTHX_ s, (SV *)newAV());
             HE *he;
+            SSize_t left = 0, skip;
+            while (hv_iternext(hv)) left++;
             hv_iterinit(hv);
             while ((he = hv_iternext(hv))) av_push(kav, newSVsv(hv_iterkeysv(he)));
             n = AvFILLp(kav) + 1;
+            for (skip = n - left; skip > 0 && hv_iternext(hv); skip--)
+                ;
             ks = klist_push(aTHX_ s, n);
             for (i = 0; i < n; i++) {
                 SV *k = AvARRAY(kav)[i];
@@ -2255,6 +2269,13 @@ typedef struct {
 #define K_AGG     2    /* an array or hash */
 #define K_VALUE   3    /* a thawed object: REFP copies the slot */
 
+/* A direct-mapped cache of hash keys reached by COPY: the key SV, shared
+ * (it carries its hash), by the offset of the string it copies. */
+#define KC_SIZE 64
+
+/* the span of body bytes of a block of string-start bits */
+#define SB_SPAN 4096
+
 typedef struct {
     const dec_opt       *o;
     const unsigned char *buf, *p, *end;   /* buf: the document's first byte */
@@ -2264,7 +2285,11 @@ typedef struct {
     int                  sereal;    /* a Sereal document: its protocol version (2 to 7) */
     IV                   depth;
     stl_map              tracked;   /* offset => kind (a), SV (p) */
-    unsigned char       *sbits;     /* a bit per body byte: a string item starts here */
+    unsigned char      **sbits;     /* a bit per body byte, a string item starts there: in
+                                     * blocks of SB_SPAN bytes, made at the first such item */
+    size_t               nsbits;
+    unsigned char       *sbtop[8];  /* sbits itself for a body of up to 8 blocks */
+    unsigned char        sbfirst[SB_SPAN / 8];   /* the first block made */
     stl_map              classes;   /* offset => class name SV (p) */
     SV                 **weak;      /* WEAKEN slots, counted */
     const unsigned char **weakat;
@@ -2273,38 +2298,82 @@ typedef struct {
     size_t               npk, cappk;
     int                  ld_have, ld_fmt, ld_size;
     AV                  *hold;      /* values being made: freed on an error */
+    SV                  *root;      /* the body's root while it is made */
     HV                  *st_sint, *st_bytes, *st_ordered;
+    struct kc_ent { uint64_t off; SV *sv; } *kc;   /* COPY keys: shared-key SVs by offset */
+    uint64_t             kcused;    /* a bit per kc entry in use */
+    size_t               nsbused;   /* sbits blocks made */
 } dec_t;
 
 static void
 dec_reset(pTHX_ dec_t *s)
 {
     size_t i;
+    for (i = 0; s->kcused; i++)
+        if (s->kcused >> i & 1) {
+            s->kcused &= ~((uint64_t)1 << i);
+            SvREFCNT_dec(s->kc[i].sv);
+        }
     for (i = 0; i < s->tracked.cap; i++)
         if (s->tracked.t[i].key) SvREFCNT_dec((SV *)s->tracked.t[i].p);
     stl_map_free(&s->tracked);
     for (i = 0; i < s->classes.cap; i++)
         if (s->classes.t[i].key) SvREFCNT_dec((SV *)s->classes.t[i].p);
     stl_map_free(&s->classes);
-    free(s->sbits);
-    s->sbits = NULL;
+    if (s->sbits) {
+        for (i = 0; s->nsbused && i < s->nsbits; i++)
+            if (s->sbits[i]) {
+                if (s->sbits[i] == s->sbfirst) memset(s->sbfirst, 0, sizeof s->sbfirst);
+                else free(s->sbits[i]);
+                s->nsbused--;
+            }
+        if (s->sbits != s->sbtop) free(s->sbits);
+        s->sbits = NULL;
+    }
     for (i = 0; i < s->nweak; i++) SvREFCNT_dec(s->weak[i]);
     s->nweak = 0;
     s->npk = 0;
     s->ld_have = 0;
 }
 
+/* A cleared decoder state's own memory. */
+static void
+dec_free_mem(dec_t *s)
+{
+    free(s->weak);
+    free(s->weakat);
+    free(s->pk);
+    free(s->kc);
+    Safefree(s);
+}
+
+/* At the end of a decode, also on an error: the state is cleared and kept
+ * for the next decode (one spare per interpreter), else freed. */
 static void
 dec_free_destructor(pTHX_ void *p)
 {
     dec_t *s = (dec_t *)p;
+    dMY_CXT;
     dec_reset(aTHX_ s);
-    free(s->weak);
-    free(s->weakat);
-    free(s->pk);
-    s->weak = NULL; s->weakat = NULL; s->pk = NULL;
-    s->capweak = s->cappk = 0;
     if (s->hold) { SvREFCNT_dec((SV *)s->hold); s->hold = NULL; }
+    if (s->root) { SvREFCNT_dec(s->root); s->root = NULL; }
+    if (!MY_CXT.dec_spare) {
+        MY_CXT.dec_spare = s;
+        return;
+    }
+    dec_free_mem(s);
+}
+
+/* At the interpreter's end (perl_destruct): the spare state is freed. */
+static void
+dec_spare_free(pTHX_ void *p)
+{
+    dMY_CXT;
+    PERL_UNUSED_ARG(p);
+    if (MY_CXT.dec_spare) {
+        dec_free_mem((dec_t *)MY_CXT.dec_spare);
+        MY_CXT.dec_spare = NULL;
+    }
 }
 
 #define OFF(s, at) ((uint64_t)((at) - (s)->base + 1))
@@ -2442,6 +2511,35 @@ check_utf8(pTHX_ dec_t *s, const unsigned char *p, size_t n)
     }
 }
 
+/* The string-start bits: a block of SB_SPAN / 8 bytes per SB_SPAN body
+ * bytes, made when the first string starts in it (a document of long
+ * strings needs few). */
+
+STL_INLINE void
+sbit_set(dec_t *s, uint64_t off)
+{
+    size_t pos = (size_t)(off - 1);
+    unsigned char *b = s->sbits[pos / SB_SPAN];
+    if (STL_UNLIKELY(!b)) {
+        b = s->nsbused ? (unsigned char *)calloc(SB_SPAN / 8, 1) : s->sbfirst;
+        if (!b) stl_nomem();
+        s->sbits[pos / SB_SPAN] = b;
+        s->nsbused++;
+    }
+    pos %= SB_SPAN;
+    b[pos >> 3] |= (unsigned char)(1u << (pos & 7));
+}
+
+/* off is within the body */
+STL_INLINE int
+sbit_get(const dec_t *s, uint64_t off)
+{
+    size_t pos = (size_t)(off - 1);
+    const unsigned char *b = s->sbits[pos / SB_SPAN];
+    pos %= SB_SPAN;
+    return b && (b[pos >> 3] & (1u << (pos & 7)));
+}
+
 /* The body of a string item whose tag t was read at `at`. */
 static void
 rd_string(pTHX_ dec_t *s, int t, const unsigned char *at, const unsigned char **pp, size_t *n, int *utf8)
@@ -2458,7 +2556,7 @@ rd_string(pTHX_ dec_t *s, int t, const unsigned char *at, const unsigned char **
     }
     *pp = rd_bytes(aTHX_ s, *n, "string");
     if (*utf8 && s->vutf8) check_utf8(aTHX_ s, *pp, *n);
-    s->sbits[(off - 1) >> 3] |= (unsigned char)(1u << ((off - 1) & 7));
+    sbit_set(s, off);
 }
 
 /* The string a COPY at `at` refers to. */
@@ -2468,7 +2566,7 @@ copy_string(pTHX_ dec_t *s, const unsigned char *at, const unsigned char **pp, s
     const unsigned char *start = s->p, *p;
     int big, t;
     uint64_t o = rd_varint(aTHX_ s, &big);
-    if (big || o < 1 || o > (uint64_t)(s->end - s->base) || !(s->sbits[(o - 1) >> 3] & (1u << ((o - 1) & 7))))
+    if (big || o < 1 || o > (uint64_t)(s->end - s->base) || !sbit_get(s, o))
         DFAIL(s, at, "COPY of offset %" SVf ", which holds no string", SVfARG(varint_text(aTHX_ start, s->p, big, o)));
     p = s->base + o - 1;
     t = *p++ & 0x7f;
@@ -2525,6 +2623,15 @@ static void
 set_string(pTHX_ SV *sv, const unsigned char *p, size_t n, int utf8)
 {
     char *d;
+#ifdef sv_setpvn_fresh
+    if (SvTYPE(sv) == SVt_NULL) {
+        /* a new slot: no reallocation to plan for (as newSVpvn) */
+        sv_upgrade(sv, SVt_PV);
+        sv_setpvn_fresh(sv, (const char *)p, n);
+        if (utf8) SvUTF8_on(sv);
+        return;
+    }
+#endif
     sv_upgrade(sv, SVt_PV);
     d = SvGROW(sv, n + 1);
     memcpy(d, p, n);
@@ -2612,6 +2719,114 @@ item(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
     return r;
 }
 
+static double le_double(const unsigned char *p);
+
+/* The next item when it is a plain leaf, made at once as a new SV; NULL
+ * (nothing read) for anything else: a tracked item, an item that may
+ * fail or needs more than its bytes, the rud1 page's strings and Sints. */
+STL_INLINE SV *
+leaf(pTHX_ dec_t *s)
+{
+    const unsigned char *at = s->p, *p;
+    int t;
+    uint64_t u;
+    if (STL_UNLIKELY(at >= s->end)) return NULL;
+    t = *at;
+    if (t <= 0x0f) { s->p++; return newSViv(t); }
+    if (t <= 0x1f) { s->p++; return newSViv(t - 32); }
+    if (t == T_VARINT || t == T_NEG_VARINT) {
+        p = at + 1;
+        if (STL_UNLIKELY(stl_varint_get(&p, s->end, &u) != STL_VI_OK)) return NULL;
+        if (t == T_VARINT) { s->p = p; return newSVuv((UV)u); }
+        if (STL_UNLIKELY(!u || u > (uint64_t)IV_MAX)) return NULL;
+        s->p = p;
+        return newSViv(-(IV)u);
+    }
+    if (s->rud1) return NULL;
+    if (t >= T_SHORT_BINARY && t < T_TRACK) {
+        size_t n = (size_t)(t - T_SHORT_BINARY);
+        uint64_t off = OFF(s, at);
+        if (STL_UNLIKELY(n >= (size_t)(s->end - at))) return NULL;
+        sbit_set(s, off);
+        s->p = at + 1 + n;
+        return newSVpvn((const char *)at + 1, n);
+    }
+    switch (t) {
+    case T_ZIGZAG:
+        p = at + 1;
+        if (STL_UNLIKELY(stl_varint_get(&p, s->end, &u) != STL_VI_OK)) return NULL;
+        s->p = p;
+        return newSViv((u & 1) ? -(IV)(u >> 1) - 1 : (IV)(u >> 1));
+    case T_DOUBLE:
+        if (STL_UNLIKELY((size_t)(s->end - at) < 9)) return NULL;
+        s->p = at + 9;
+        return newSVnv((NV)le_double(at + 1));
+    case T_FLOAT: {
+        float f;
+        unsigned char b[4];
+        if (STL_UNLIKELY((size_t)(s->end - at) < 5)) return NULL;
+        memcpy(b, at + 1, 4);
+#if BYTEORDER == 0x4321 || BYTEORDER == 0x87654321
+        { unsigned char x = b[0]; b[0] = b[3]; b[3] = x; x = b[1]; b[1] = b[2]; b[2] = x; }
+#endif
+        memcpy(&f, b, 4);
+        s->p = at + 5;
+        return newSVnv((NV)(double)f);
+    }
+    case T_YES:
+    case T_TRUE:
+        s->p++;
+        return newSVsv(&PL_sv_yes);
+    case T_NO:
+    case T_FALSE:
+        s->p++;
+        return newSVsv(&PL_sv_no);
+    case T_BINARY:
+    case T_STR_UTF8: {
+        size_t n;
+        int utf8;
+        SV *sv;
+        s->p++;
+        rd_string(aTHX_ s, t, at, &p, &n, &utf8);
+        sv = newSVpvn((const char *)p, n);
+        if (utf8) SvUTF8_on(sv);
+        return sv;
+    }
+    }
+    return NULL;
+}
+
+/* A new value slot for the next item: ready for a reference when the
+ * item makes one (no upgrade then), else empty. */
+STL_INLINE SV *
+new_slot(pTHX_ dec_t *s)
+{
+    if (STL_LIKELY(s->p < s->end)) {
+        int t = *s->p & 0x7f;
+        if ((t >= T_ARRAYREF_0 && t < T_SHORT_BINARY) || t == T_REFN || t == T_REFP) return newSV_type(SVt_IV);
+    }
+    return newSV(0);
+}
+
+static void array(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase);
+static void hash(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase);
+
+/* An ARRAYREF_N or HASHREF_N next (untracked): made into slot at once, as
+ * item_ would; 0 for anything else. */
+STL_INLINE int
+agg_ref(pTHX_ dec_t *s, SV *slot)
+{
+    const unsigned char *at = s->p;
+    int t;
+    if (STL_UNLIKELY(at >= s->end)) return 0;
+    t = *at;
+    if (t < T_ARRAYREF_0 || t >= T_SHORT_BINARY) return 0;
+    s->p++;
+    if (t < T_HASHREF_0) array(aTHX_ s, slot, (uint64_t)(t - T_ARRAYREF_0), at, s->npk);
+    else hash(aTHX_ s, slot, (uint64_t)(t - T_HASHREF_0), at, s->npk);
+    return 1;
+}
+
 static void
 array(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase)
 {
@@ -2632,16 +2847,15 @@ array(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbas
     if (n) av_extend(av, (SSize_t)n - 1);
     for (i = 0; i < (SSize_t)n; i++) {
         SV *el, *alias;
-        if (s->p < s->end && *s->p <= 0x1f) {
-            /* the most common item, made at once */
-            int t = *s->p++;
-            AvARRAY(av)[i] = newSViv(t < 16 ? t : t - 32);
+        if ((el = leaf(aTHX_ s)) != NULL) {
+            AvARRAY(av)[i] = el;
             AvFILLp(av) = i;
             continue;
         }
-        el = newSV(0);
+        el = new_slot(aTHX_ s);
         AvARRAY(av)[i] = el;
         AvFILLp(av) = i;
+        if (agg_ref(aTHX_ s, el)) continue;
         alias = item(aTHX_ s, el, 1, s->npk);
         if (alias) {
             AvARRAY(av)[i] = SvREFCNT_inc_simple_NN(alias);
@@ -2649,6 +2863,42 @@ array(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbas
         }
     }
     LEAVE_D(s);
+}
+
+/* hv_common: an entry made with a null value, for the caller to fill */
+#ifdef HV_FETCH_EMPTY_HE
+#  define HVF_EMPTY HV_FETCH_EMPTY_HE
+#else
+#  define HVF_EMPTY 0
+#endif
+
+/* A hash key given by COPY at s->p: the shared key SV (the cache's). */
+static SV *
+copy_key(pTHX_ dec_t *s, int flags)
+{
+    const unsigned char *at = s->p, *start, *kp;
+    size_t kn;
+    int utf8, big;
+    uint64_t o;
+    unsigned i;
+    s->p++;
+    start = s->p;
+    o = rd_varint(aTHX_ s, &big);
+    i = big ? 0 : (unsigned)(o % KC_SIZE);
+    if (!big && (s->kcused >> i & 1) && s->kc[i].off == o) return s->kc[i].sv;
+    s->p = start;
+    copy_string(aTHX_ s, at, &kp, &kn, &utf8);
+    if ((flags & SI_UTF8) && !utf8) DFAILS(s, at, "the hash key is not a STR_UTF8 string");
+    if (kn > I32_MAX) croak("Steriol: a hash key of %" UVuf " bytes is longer than Perl's hash keys", (UV)kn);
+    if (!s->kc) {
+        s->kc = (struct kc_ent *)malloc(KC_SIZE * sizeof(struct kc_ent));
+        if (!s->kc) stl_nomem();
+    }
+    if (s->kcused >> i & 1) SvREFCNT_dec(s->kc[i].sv);
+    s->kcused |= (uint64_t)1 << i;
+    s->kc[i].sv = newSVpvn_share((const char *)kp, utf8 ? -(I32)kn : (I32)kn, 0);
+    s->kc[i].off = o;
+    return s->kc[i].sv;
 }
 
 static void
@@ -2678,34 +2928,76 @@ hash(pTHX_ dec_t *s, SV *slot, uint64_t n, const unsigned char *at, size_t rbase
     for (k = rbase; k < s->npk; k++) track(aTHX_ s, s->pk[k], (SV *)hv, K_AGG);
     s->npk = rbase;
     enter(aTHX_ s, at);
+    if (!kav) {
+        if (n > 5) hv_ksplit(hv, (IV)n);
+        for (i = 0; i < n; i++) {
+            const unsigned char *kat = s->p, *kp = NULL;
+            size_t kn = 0;
+            int utf8 = 0;
+            SV *ksv = NULL, *v, *alias;
+            HE *he;
+            STRLEN before = HvTOTALKEYS(hv);
+            I32 klen = 0;
+            if (s->p < s->end && (*s->p & 0x7f) == T_COPY && !(s->rud1 && (*s->p & T_TRACK))) {
+                /* a repeated key: its shared SV carries the hash */
+                ksv = copy_key(aTHX_ s, s->rud1 ? SI_UTF8 : 0);
+                he = (HE *)hv_common(hv, ksv, NULL, 0, 0, HV_FETCH_LVALUE | HVF_EMPTY, NULL, 0);
+            }
+            else {
+                string_item(aTHX_ s, "hash key", (s->rud1 ? SI_UTF8 : 0) | SI_TEXT, &kp, &kn, &utf8);
+                if (kn > I32_MAX) croak("Steriol: a hash key of %" UVuf " bytes is longer than Perl's hash keys", (UV)kn);
+                klen = utf8 ? -(I32)kn : (I32)kn;
+                he = (HE *)hv_common_key_len(hv, (const char *)kp, klen, HV_FETCH_LVALUE | HVF_EMPTY, NULL, 0);
+            }
+            if (!he) stl_nomem();
+            if (HvTOTALKEYS(hv) == before) {
+                if (ksv) {
+                    s->p = kat;
+                    string_item(aTHX_ s, "hash key", SI_TEXT, &kp, &kn, &utf8);
+                }
+                dfail(aTHX_ s, kat, sv_2mortal(newSVpvf("a duplicate hash key %" SVf, SVfARG(show_key(aTHX_ kp, kn, utf8)))));
+            }
+#ifdef HV_FETCH_EMPTY_HE
+            /* the value, made at once when it is a plain leaf; HeVAL is
+             * set before anything that can call back into Perl */
+            if ((v = leaf(aTHX_ s)) != NULL) { HeVAL(he) = v; continue; }
+            v = new_slot(aTHX_ s);
+            HeVAL(he) = v;
+            if (agg_ref(aTHX_ s, v)) continue;
+#else
+            v = HeVAL(he);
+#endif
+            alias = item(aTHX_ s, v, 1, s->npk);
+            if (alias) {
+                SvREFCNT_inc_simple_void_NN(alias);
+                if (ksv) (void)hv_common(hv, ksv, NULL, 0, 0, HV_FETCH_ISSTORE, alias, 0);
+                else (void)hv_store(hv, (const char *)kp, klen, alias, 0);
+            }
+        }
+        LEAVE_D(s);
+        return;
+    }
     for (i = 0; i < n; i++) {
         const unsigned char *kat = s->p, *kp;
         size_t kn;
         int utf8;
         SV **svp, *alias;
-        HV *into = kav ? ihv : hv;
         STRLEN before;
         I32 klen;
         string_item(aTHX_ s, "hash key", (s->rud1 ? SI_UTF8 : 0) | SI_TEXT, &kp, &kn, &utf8);
         if (kn > I32_MAX) croak("Steriol: a hash key of %" UVuf " bytes is longer than Perl's hash keys", (UV)kn);
         klen = utf8 ? -(I32)kn : (I32)kn;
-        before = HvTOTALKEYS(into);
-        svp = hv_fetch(into, (const char *)kp, klen, 1);
+        before = HvTOTALKEYS(ihv);
+        svp = hv_fetch(ihv, (const char *)kp, klen, 1);
         if (!svp) stl_nomem();
-        if (HvTOTALKEYS(into) == before)
+        if (HvTOTALKEYS(ihv) == before)
             dfail(aTHX_ s, kat, sv_2mortal(newSVpvf("a duplicate hash key %" SVf, SVfARG(show_key(aTHX_ kp, kn, utf8)))));
-        if (kav) {
-            sv_setiv(*svp, AvFILLp(kav) + 1);
-            av_push(kav, str_sv(aTHX_ kp, kn, utf8));
-            svp = hv_fetch(vhv, (const char *)kp, klen, 1);
-            if (!svp) stl_nomem();
-            alias = item(aTHX_ s, *svp, 1, s->npk);
-            if (alias) (void)hv_store(vhv, (const char *)kp, klen, SvREFCNT_inc_simple_NN(alias), 0);
-        }
-        else {
-            alias = item(aTHX_ s, *svp, 1, s->npk);
-            if (alias) (void)hv_store(hv, (const char *)kp, klen, SvREFCNT_inc_simple_NN(alias), 0);
-        }
+        sv_setiv(*svp, AvFILLp(kav) + 1);
+        av_push(kav, str_sv(aTHX_ kp, kn, utf8));
+        svp = hv_fetch(vhv, (const char *)kp, klen, 1);
+        if (!svp) stl_nomem();
+        alias = item(aTHX_ s, *svp, 1, s->npk);
+        if (alias) (void)hv_store(vhv, (const char *)kp, klen, SvREFCNT_inc_simple_NN(alias), 0);
     }
     LEAVE_D(s);
 }
@@ -3489,9 +3781,14 @@ dec_body(pTHX_ dec_t *s, const unsigned char *start, const unsigned char *end, i
     if (start >= end) DFAILS(s, start, "empty document body");
     if (!s->rud1 && (!s->sereal || s->sereal >= 7)) declarations(aTHX_ s);
     s->base = s->p;
-    s->sbits = (unsigned char *)calloc((size_t)(end - s->base) / 8 + 1, 1);
+    s->nsbits = (size_t)(end - s->base) / SB_SPAN + 1;
+    if (s->nsbits <= sizeof s->sbtop / sizeof s->sbtop[0]) {
+        s->sbits = s->sbtop;
+        memset(s->sbtop, 0, s->nsbits * sizeof s->sbtop[0]);
+    }
+    else s->sbits = (unsigned char **)calloc(s->nsbits, sizeof(unsigned char *));
     if (!s->sbits) stl_nomem();
-    root = hold(aTHX_ s);
+    root = s->root = newSV(0);
     item(aTHX_ s, root, 0, 0);
     if (!stream && s->p != s->end) DFAILS(s, s->p, "bytes after the root value");
     for (i = 0; i < s->tracked.cap; i++)
@@ -3504,8 +3801,7 @@ dec_body(pTHX_ dec_t *s, const unsigned char *start, const unsigned char *end, i
             DFAILS(s, s->weakat[i], "a weak reference whose referent nothing else in the document holds");
     }
     *stop = (size_t)(s->p - s->buf);
-    SvREFCNT_inc_simple_void_NN(root);
-    unhold(aTHX_ s, 1);
+    s->root = NULL;
     dec_reset(aTHX_ s);
     return sv_2mortal(root);
 }
@@ -3546,8 +3842,15 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
         if (!sereal && ((bits & 0xfe) || (!(bits & 1) && slen > 1))) return DEC_HANDOFF;
     }
     ENTER;
-    Newxz(s, 1, dec_t);
-    SAVEFREEPV(s);
+    {
+        dMY_CXT;
+        if ((s = (dec_t *)MY_CXT.dec_spare) != NULL) {
+            MY_CXT.dec_spare = NULL;
+            s->depth = 0; s->plain = 0;
+            s->st_sint = s->st_bytes = s->st_ordered = NULL;
+        }
+        else Newxz(s, 1, dec_t);
+    }
     SAVEDESTRUCTOR_X(dec_free_destructor, s);
     s->o = o;
     s->buf = buf;
@@ -3585,12 +3888,14 @@ call_pp(pTHX_ const char *name, SV **args, int nargs, I32 flags, int *n)
 static const enc_opt *
 enc_opts(pTHX_ SV *self)
 {
-    SV **svp;
+    dMY_CXT;
+    HE *he;
+    SV *sv;
     if (!SvROK(self) || SvTYPE(SvRV(self)) != SVt_PVHV) return NULL;
-    svp = hv_fetchs((HV *)SvRV(self), "_xs", 0);
-    if (!svp || !SvPOK(*svp) || SvCUR(*svp) != sizeof(enc_opt)) return NULL;
+    he = hv_fetch_ent((HV *)SvRV(self), MY_CXT.k_xs, 0, 0);
+    if (!he || !SvPOK(sv = HeVAL(he)) || SvCUR(sv) != sizeof(enc_opt)) return NULL;
     {
-        const enc_opt *o = (const enc_opt *)SvPVX(*svp);
+        const enc_opt *o = (const enc_opt *)SvPVX(sv);
         return o->magic == ENC_MAGIC ? o : NULL;
     }
 }
@@ -3598,12 +3903,14 @@ enc_opts(pTHX_ SV *self)
 static const dec_opt *
 dec_opts(pTHX_ SV *self)
 {
-    SV **svp;
+    dMY_CXT;
+    HE *he;
+    SV *sv;
     if (!SvROK(self) || SvTYPE(SvRV(self)) != SVt_PVHV) return NULL;
-    svp = hv_fetchs((HV *)SvRV(self), "_xs", 0);
-    if (!svp || !SvPOK(*svp) || SvCUR(*svp) != sizeof(dec_opt)) return NULL;
+    he = hv_fetch_ent((HV *)SvRV(self), MY_CXT.k_xs, 0, 0);
+    if (!he || !SvPOK(sv = HeVAL(he)) || SvCUR(sv) != sizeof(dec_opt)) return NULL;
     {
-        const dec_opt *o = (const dec_opt *)SvPVX(*svp);
+        const dec_opt *o = (const dec_opt *)SvPVX(sv);
         return o->magic == DEC_MAGIC ? o : NULL;
     }
 }
@@ -3649,6 +3956,9 @@ BOOT:
 {
     MY_CXT_INIT;
     Zero(&MY_CXT, 1, my_cxt_t);
+    MY_CXT.k_xs = newSVpvs_share("_xs");
+    MY_CXT.k_consumed = newSVpvs_share("_consumed");
+    call_atexit(dec_spare_free, NULL);
 }
 
 void
@@ -3657,6 +3967,9 @@ CLONE(...)
   {
     MY_CXT_CLONE;
     Zero(&MY_CXT, 1, my_cxt_t);
+    MY_CXT.k_xs = newSVpvs_share("_xs");
+    MY_CXT.k_consumed = newSVpvs_share("_consumed");
+    call_atexit(dec_spare_free, NULL);
     PERL_UNUSED_VAR(items);
   }
 
@@ -3742,7 +4055,7 @@ _reset_stats()
   CODE:
   {
     dMY_CXT;
-    Zero(&MY_CXT, 1, my_cxt_t);
+    MY_CXT.enc_handoff = MY_CXT.enc_error = MY_CXT.dec_handoff = MY_CXT.dec_error = 0;
   }
 
 int
@@ -3837,7 +4150,12 @@ decode(SV *self, SV *blob, ...)
     if (buf) st = decode_doc(aTHX_ o, buf, len, 1, 0, 0, &data, &header, &consumed);
     if (st == DEC_OK) {
         readonly_pass(aTHX_ o, data);
-        (void)hv_stores((HV *)SvRV(self), "_consumed", newSVuv(consumed));
+        {
+            dMY_CXT;
+            HE *he = hv_fetch_ent((HV *)SvRV(self), MY_CXT.k_consumed, 1, 0);
+            if (!he) stl_nomem();
+            sv_setuv(HeVAL(he), (UV)consumed);
+        }
         if (items > 2) sv_setsv(ST(2), data);
         ST(0) = data;
         XSRETURN(1);
