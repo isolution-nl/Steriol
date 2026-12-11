@@ -4,8 +4,8 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.003_001';
-$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
+our $VERSION = '0.003_002';
+$VERSION =~ tr/_//d;    # 0.003_002 is a developer release; numeric 0.003002
 
 # The object: { k => [keys in order], i => {key => index}, v => {key => value} }.
 

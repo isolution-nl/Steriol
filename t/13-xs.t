@@ -249,7 +249,8 @@ is($bad, 0, 'mutated documents: the same data or the same error');
     my %r = map { ($_ => 1) } 'a' .. 'l';
     Hash::Util::lock_keys(%r);
     delete @r{qw(k l)};
-    local %ENV = map { ($_ => 1) } 'a' .. 'j';
+    # upper-case keys: on Windows %ENV gives its keys upper-cased
+    local %ENV = map { ($_ => 1) } 'A' .. 'J';
     for my $c ([ restricted => \%r ], [ '%ENV' => \%ENV ]) {
         my ($name, $h) = @$c;
         for my $o ({}, { canonical => 1 }) {
@@ -260,7 +261,7 @@ is($bad, 0, 'mutated documents: the same data or the same error');
                 last if ++$n > 30;
                 Steriol::Encoder->new($o)->encode($h);
             }
-            is(join(',', sort @seen), join(',', 'a' .. 'j'), 'each() goes on, ' . $name . (%$o ? ', canonical' : ''));
+            is(join(',', sort @seen), join(',', $name eq '%ENV' ? 'A' .. 'J' : 'a' .. 'j'), 'each() goes on, ' . $name . (%$o ? ', canonical' : ''));
         }
     }
     {

@@ -1,5 +1,6 @@
 use v5.36;
 use Test::More;
+use Config ();
 use Scalar::Util qw(weaken isweak);
 use Digest::SHA qw(sha256_hex);
 use Steriol::Encoder;
@@ -170,8 +171,12 @@ for my $e (@enc) {
     } 1 .. 2000;
     my @docs = map { $_->new({ canonical => 1 })->encode(\%big) } 'Steriol::Encoder', 'Steriol::Encoder::PP';
     is($docs[0], $docs[1], 'the large structure: XS and PP alike');
-    is(length $docs[0], 142423, 'the large structure: its length');
-    is(sha256_hex($docs[0]), '123543ac33c72b0528bef069a78822de964c96d1e6de7b18afe896ef7fec9cda', 'the large structure: its bytes');
+    SKIP: {
+        # pinned for a 64-bit IV: with a 32-bit one 2**53 + n is a float
+        skip 'the pinned bytes are of a perl with 64-bit integers', 2 if $Config::Config{ivsize} < 8;
+        is(length $docs[0], 142423, 'the large structure: its length');
+        is(sha256_hex($docs[0]), '123543ac33c72b0528bef069a78822de964c96d1e6de7b18afe896ef7fec9cda', 'the large structure: its bytes');
+    }
     is_deeply($dec->decode($docs[0]), \%big, 'the large structure: decoded');
 }
 

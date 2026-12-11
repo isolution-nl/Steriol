@@ -3,7 +3,13 @@ Revision history for Steriol
 Newest first. Compatibility: every later Steriol decoder reads every
 earlier protocol version, so upgrade the readers before the writers.
 
-0.003_001  Unreleased
+0.003_002  Unreleased
+    - Tests: t/16-robust.t pins the large structure's bytes only on a perl
+      with 64-bit integers (on a 32-bit one 2**53 + n is a float); t/13-xs.t
+      uses upper-case %ENV keys (Windows gives them upper-cased). Found by
+      CPAN Testers on 0.003_001: i686 Linux and MSWin32.
+
+0.003_001  2026-12-11
     - A developer release: an odd minor version is a series of them
       (0.003_001, 0.003_002, ...), not indexed by PAUSE, META says
       release_status 'testing'; the next stable release is 0.004.

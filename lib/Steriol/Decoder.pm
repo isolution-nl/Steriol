@@ -4,8 +4,8 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.003_001';
-$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
+our $VERSION = '0.003_002';
+$VERSION =~ tr/_//d;    # 0.003_002 is a developer release; numeric 0.003002
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # The backend: an XS one when it loads, unless STERIOL_PP is set; else PP.

@@ -14,8 +14,8 @@ use Steriol::Compress ();
 # the XS backend's codecs, when it is built (Steriol::Compress uses them)
 BEGIN { eval { require Steriol::XS; 1 } unless $ENV{STERIOL_PP} }
 
-our $VERSION   = '0.003_001';
-$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
+our $VERSION   = '0.003_002';
+$VERSION =~ tr/_//d;    # 0.003_002 is a developer release; numeric 0.003002
 our @EXPORT_OK = qw(dump_steriol);
 
 # Returns the annotated dump as text; on a malformed document the lines

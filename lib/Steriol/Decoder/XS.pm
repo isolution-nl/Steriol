@@ -6,8 +6,8 @@ use warnings;
 use Steriol::Decoder::PP;
 use Steriol::XS;
 
-our $VERSION = '0.003_001';
-$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
+our $VERSION = '0.003_002';
+$VERSION =~ tr/_//d;    # 0.003_002 is a developer release; numeric 0.003002
 our @ISA = ('Steriol::Decoder::PP');
 $Carp::Internal{ +__PACKAGE__ }++;
 

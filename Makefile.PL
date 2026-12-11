@@ -49,7 +49,7 @@ else {
 
 # For PAUSE: every package, by its file, at the distribution's version
 # (Steriol::Spec is POD only).
-my $version = '0.003_001';
+my $version = '0.003_002';
 my %provides = map {
     my $file = 'lib/' . s{::}{/}gr . '.pm';
     ($_ => { file => $file, version => $version })
