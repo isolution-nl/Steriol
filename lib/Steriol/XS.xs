@@ -898,9 +898,12 @@ ordered_inside(pTHX_ HV *hv, AV **keys)
     SV *obj = mg ? mg->mg_obj : NULL;
     HV *ohv;
     SV **kp, **vp;
+    const char *name;
     if (!obj || !SvROK(obj) || !SvOBJECT(SvRV(obj)) || SvTYPE(SvRV(obj)) != SVt_PVHV
-        || !HvNAME(SvSTASH(SvRV(obj))) || strNE(HvNAME(SvSTASH(SvRV(obj))), "Steriol::Hash::Ordered")
         || SvRMAGICAL(SvRV(obj)))
+        return NULL;
+    name = HvNAME(SvSTASH(SvRV(obj)));
+    if (!name || strNE(name, "Steriol::Hash::Ordered"))
         return NULL;
     ohv = (HV *)SvRV(obj);
     kp = hv_fetchs(ohv, "k", 0);
@@ -3257,7 +3260,11 @@ f64_of_int(pTHX_ SV *v, double *x)
 {
     if (SvROK(v)) {
         SV *in = SvRV(v);
-        if (!SvOBJECT(in) || !HvNAME(SvSTASH(in)) || strNE(HvNAME(SvSTASH(in)), "Steriol::Sint") || SvROK(in))
+        const char *name;
+        if (!SvOBJECT(in) || SvROK(in))
+            return -1;
+        name = HvNAME(SvSTASH(in));
+        if (!name || strNE(name, "Steriol::Sint"))
             return -1;
         v = in;
     }
@@ -3432,9 +3439,11 @@ r_typed(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
             if (r > 0) { sv_setnv(slot, x); unhold(aTHX_ s, 1); return; }
             if (r < 0) {
                 SV *out[1], *arg = v;
-                if (SvROK(v) && SvOBJECT(SvRV(v)) && HvNAME(SvSTASH(SvRV(v)))
-                    && strEQ(HvNAME(SvSTASH(SvRV(v))), "Steriol::Sint"))
-                    arg = SvRV(v);
+                if (SvROK(v) && SvOBJECT(SvRV(v))) {
+                    const char *name = HvNAME(SvSTASH(SvRV(v)));
+                    if (name && strEQ(name, "Steriol::Sint"))
+                        arg = SvRV(v);
+                }
                 pp_call(aTHX_ "Steriol::Decoder::PP::_double_of_exact", &arg, 1, out, 1);
                 if (SvOK(out[0])) {
                     sv_setsv(slot, out[0]);

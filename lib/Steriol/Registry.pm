@@ -313,6 +313,11 @@ The shortest varint of a non-negative integer, native or L<Math::BigInt>.
 
 The zigzag varint of any integer, native or L<Math::BigInt>.
 
+=for Pod::Coverage check_threads
+
+(C<check_threads> is internal: the encoders and decoders check their
+C<threads> option with it.)
+
 =head1 SEE ALSO
 
 L<Steriol::Spec>, L<Steriol::Plugin>, L<Steriol>.

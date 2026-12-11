@@ -60,6 +60,11 @@ my %provides = map {
     Steriol::Sint Steriol::State Steriol::Typed Steriol::Writer Steriol::XS
 );
 
+# make dist: no extended attributes in the tarball (macOS adds one to every
+# file, which GNU tar warns about on unpacking), where tar knows the flag.
+my $tarflags = system('tar --no-xattrs -cf ' . File::Spec->devnull . ' Makefile.PL >'
+    . File::Spec->devnull . ' 2>&1') == 0 ? '--no-xattrs -cvf' : 'cvf';
+
 WriteMakefile(
     %xs,
     DIR              => [],    # no subdirectory builds (a local _*/ copy must not join in)
@@ -145,7 +150,7 @@ WriteMakefile(
         no_index => { directory => [qw(t xt maint src)] },
         provides => \%provides,
     },
-    dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz' },
+    dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz', TARFLAGS => $tarflags },
 );
 
 # Document compression in the XS backend: the system's libraries, each

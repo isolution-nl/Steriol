@@ -6,7 +6,7 @@ use Getopt::Long qw(GetOptions);
 use Pod::Usage qw(pod2usage);
 use Steriol::Dump qw(dump_steriol);
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 
 GetOptions('hex' => \my $hex, 'help|h' => \my $help) or pod2usage(2);
 pod2usage(-verbose => 1, -exitval => 0) if $help;

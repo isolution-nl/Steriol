@@ -1028,6 +1028,10 @@ L<Steriol::Encoder>; see there for the options.
 The page offset the encoder writes: 0 (Perl), 1 (rud1) or a registered
 L<Steriol::Plugin>'s.
 
+=head2 encode_to_file
+
+See L<Steriol::Encoder>.
+
 =head1 SEE ALSO
 
 L<Steriol::Encoder>, L<Steriol::Decoder::PP>, L<Steriol::Spec>.

@@ -94,6 +94,43 @@ offset where the problem was found.
 
 Reads only the header; the body is not looked at.
 
+=head2 decode_with_offset
+
+    my $data = $dec->decode_with_offset($blob, $offset);
+
+Decodes the document that starts at byte C<$offset> (from 0) of C<$blob>;
+the document ends where its root item ends, and the bytes after it are
+left alone. With the C<incremental> option, the bytes before the offset
+and the document are removed from C<$blob>.
+
+=head2 decode_with_header_and_offset
+
+    my ($data, $header) = $dec->decode_with_header_and_offset($blob, $offset);
+
+=head2 decode_only_header_with_offset
+
+    my $header = $dec->decode_only_header_with_offset($blob, $offset);
+
+As L</decode_with_header> and L</decode_only_header>, for the document
+at C<$offset>.
+
+=head2 bytes_consumed
+
+    my $n = $dec->bytes_consumed;
+
+The length of the document the last decode read (0 after
+a header-only decode).
+
+=head2 decode_from_file
+
+    my $data = $dec->decode_from_file($file);
+    my @docs = $dec->decode_from_file($file);    # incremental
+    my $data = Steriol::Decoder->decode_from_file($file);
+
+Decodes the document in C<$file>; called on the class, with default
+options. With the C<incremental> option and in list context, every
+document in the file, one after the other.
+
 =head2 looks_like_steriol
 
     Steriol::Decoder->looks_like_steriol($blob)
@@ -170,6 +207,37 @@ The longest body, in bytes, that the decoder will decompress; 0, the
 default, means no limit beyond what the compressed bytes can hold. The
 length a compressed body states is checked against both before anything
 is decompressed.
+
+=item C<no_thaw_objects>
+
+With Sereal's name and meaning: a frozen object (OBJECT_FREEZE,
+OBJECTV_FREEZE) is not given to its class's THAW. It decodes as the array
+of its FREEZE results with the class name appended, blessed into
+C<Steriol::Decoder::THAW_args>. C<no_bless_objects> goes first: with
+both, the array comes back unblessed and without the class name.
+
+=item C<set_readonly>, C<set_readonly_scalars>
+
+With Sereal's names and meanings. C<set_readonly> makes the decoded data
+read-only all the way down: every scalar, and every array and hash itself.
+C<set_readonly_scalars> makes only the scalars that are not references
+read-only. With both, C<set_readonly> wins. A Math::BigInt or
+Math::BigRat is a value: its inside is left alone.
+
+=item C<incremental>
+
+With Sereal's name and meaning: every decode removes the document it read
+(and, with an offset, the bytes before it) from the front of its input,
+which must be modifiable, so that a buffer of documents can be decoded
+one after the other. Off by default.
+
+=item C<threads>
+
+C<auto> (the default, as many threads as the machine has CPUs) or a whole
+number; C<STERIOL_THREADS> in the environment overrides it. Sereal has no
+such option. The XS backend uses it only to check that a string of 1 MiB
+or more is valid UTF-8, with at most 16 threads. 0 or 1 means one thread.
+The pure-Perl backend accepts the option and runs single-threaded.
 
 =back
 
