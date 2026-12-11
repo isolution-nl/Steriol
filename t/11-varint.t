@@ -4,6 +4,11 @@ use Math::BigInt;
 use Steriol::Registry qw(varint zigzag);
 use Steriol::Reader;
 use Steriol::Writer;
+use Steriol::Int;
+
+# An integer of up to 64 bits, exact on any perl: native where it fits, on a
+# perl with 32-bit integers else a Steriol::Int.
+sub int64 ($s) { Steriol::Registry::INT32 ? Steriol::Int::_of(Math::BigInt->new($s)) : 0 + $s }
 
 sub read_v ($bytes, $how = 'varint') {
     my $r = Steriol::Reader->new(buffer => \$bytes);
@@ -12,7 +17,8 @@ sub read_v ($bytes, $how = 'varint') {
     return $v;
 }
 
-my @cases = (0, 1, 127, 128, 255, 300, 16383, 16384, 4294967295, 4294967296, 9007199254740992, 9223372036854775807, ~0);
+my @cases = map { int64($_) } qw(0 1 127 128 255 300 16383 16384 4294967295 4294967296 9007199254740992
+    9223372036854775807 18446744073709551615);
 for my $n (@cases) {
     is(read_v(varint($n)), $n, "varint $n");
 }
@@ -23,10 +29,10 @@ for my $s ('18446744073709551616', '1' . '0' x 50, '3402823669209384634633746074
     is("$v", $s, "big varint $s");
 }
 is(unpack('H*', varint(300)), 'ac02', 'varint bytes');
-is(unpack('H*', varint(~0)), 'ffffffffffffffffff01', 'varint of 2**64-1 is 10 bytes');
+is(unpack('H*', varint(int64('18446744073709551615'))), 'ffffffffffffffffff01', 'varint of 2**64-1 is 10 bytes');
 is(unpack('H*', varint(Math::BigInt->new('18446744073709551616'))), '80808080808080808002', 'varint of 2**64');
 
-for my $n (0, -1, 1, -2, 63, -64, 64, 9223372036854775807, -9223372036854775807 - 1) {
+for my $n (map { int64($_) } qw(0 -1 1 -2 63 -64 64 9223372036854775807 -9223372036854775808)) {
     is(read_v(zigzag($n), 'zigzag'), $n, "zigzag $n");
 }
 is(unpack('H*', zigzag(-1)), '01', 'zigzag -1');

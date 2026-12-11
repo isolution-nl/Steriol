@@ -15,6 +15,9 @@ Build options, as environment variables for perl Makefile.PL:
     STERIOL_PP=1          build no XS backend, even with a compiler
     STERIOL_NO_THREADS=1  build the XS backend without worker threads
     STERIOL_OPTIMIZE=...  the C optimization flags (default -O2)
+                          (-DSTERIOL_STACK_BUDGET=N among them: the bytes of
+                          C stack the XS backend uses before it hands a deep
+                          document to the pure-Perl one; default 262144)
     STERIOL_NO_ZSTD=1, STERIOL_NO_ZLIB=1, STERIOL_NO_SNAPPY=1
                           build without that compression library
 

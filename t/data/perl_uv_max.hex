@@ -1,4 +1,6 @@
 # value: ~0
 # show: I18446744073709551615
+# value32: Steriol::Int->new("18446744073709551615")
+# show32: Int(18446744073709551615)
 3df3746c 010000
 20 ff ff ff ff ff ff ff ff ff 01

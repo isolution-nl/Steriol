@@ -273,6 +273,13 @@ FLOAT, DOUBLE and FLOAT_128 are IEEE 754 binary32, binary64 and binary128
 in little-endian byte order. A decoder on a platform without the format
 may round a FLOAT_128 to the nearest value it can hold (ties to even).
 
+There is one NaN on the wire: an encoder writes every NaN, whatever its
+sign or payload on the platform, as the quiet positive NaN, FLOAT with
+the bits 0x7FC00000 (bytes C<00 00 c0 7f>), which is the binary64
+0x7FF8000000000000. A decoder reads any NaN, in any float item, as a NaN.
+(Platforms differ: x86 makes its NaNs negative, ARM positive. A protocol
+that wrote the platform's bits would give one value two documents.)
+
 =head2 Strings
 
 BINARY and SHORT_BINARY_n are bytes. STR_UTF8 is text: its bytes must be
@@ -492,7 +499,10 @@ number as its integer when the string is exactly that signed integer's
 decimal text, else as its string; a string with Perl's UTF-8 flag as
 STR_UTF8, any other string as BINARY; the builtin booleans as YES and NO.
 A Math::BigInt is an integer item of any size; integers that do not fit
-a native integer decode as Math::BigInt. Every other class, Math::BigRat
+a native integer decode as Math::BigInt. (On a perl whose native
+integers have 32 bits, one that fits 64 bits decodes as a Steriol::Int,
+a Math::BigInt that encodes as the plain integer item again, in Sereal
+documents too.) Every other class, Math::BigRat
 included, travels as a Perl object (OBJECT, or OBJECT_FREEZE when the
 class has FREEZE and THAW).
 

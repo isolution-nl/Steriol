@@ -29,6 +29,34 @@ earlier protocol version, so upgrade the readers before the writers.
     - The documentation says how Steriol was made: with AI tools
       (Claude, through Claude Code), designed, directed and reviewed by
       the author (Steriol, HOW IT WAS MADE).
+    - Fixes for what CPAN Testers found in 0.001:
+    - NaN: every NaN is written as the one canonical quiet NaN, FLOAT
+      00 00 c0 7f, by both backends, in Steriol and Sereal documents and
+      in Steriol::Packed (x86 wrote its negative default NaN).
+    - XS: no more unshare_hek, which is not public API (an error with
+      GCC 14 and later on perl 5.36; elsewhere the XS backend failed to
+      load). Hash keys now go through the key table only, which measured
+      as fast.
+    - XS builds on Windows (PERL_IMPLICIT_SYS): steriol_core.h and
+      steriol_codec.h are included before perl.h (each refuses to be
+      included after it), and the functions that free memory take
+      my_perl.
+    - XS: a document that nests deeper than the C stack holds no longer
+      crashes (Cygwin's stack is small): past STERIOL_STACK_BUDGET bytes
+      (256 KiB, see INSTALL) the pure-Perl backend does that document,
+      with the same result.
+    - 32-bit perls: an integer that does not fit the native IV or UV
+      decodes to a Steriol::Int, an exact Math::BigInt, and is written
+      back as the same plain integer, also under format => 'sereal'
+      (Steriol, 32-BIT PERLS). No 'Q' pack: 64-bit values are handled as
+      two 32-bit halves, in both backends and Steriol::Packed's u64 and
+      i64.
+    - PP: the UTF-8 check reads long strings in pieces (perl 5.36 and
+      earlier refused a repeated group of more than 65534).
+    - Tests: t/16-robust.t's large integers no longer depend on whether
+      2**53 is an IV or an NV (it changed in perl 5.40); t/20-compress.t
+      skips what needs a missing zlib.
+    - No warnings with -Wall on GCC 15 and clang.
 
     [Not yet, coming soon]
     - Keyed checksums, for Sereal documents and in Steriol's own.

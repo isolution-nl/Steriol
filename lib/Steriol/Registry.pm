@@ -3,11 +3,16 @@ package Steriol::Registry;
 use v5.36;
 use strict;
 use warnings;
+use Config ();
 use Exporter 'import';
 use Carp ();
 use Math::BigInt ();
 
 our $VERSION = '0.003';
+
+# A perl whose integers (IV, UV) have 32 bits: an integer item beyond them
+# but within 64 bits decodes as a Steriol::Int (Steriol, "32-BIT PERLS").
+use constant INT32 => ($Config::Config{ivsize} // 8) < 8;
 
 use constant {
     MAGIC            => "=\xF3tl",
@@ -131,7 +136,7 @@ my @PERL = qw(
 my @RUD1 = qw(R_EXACT R_TYPED R_STATE R_PACKED R_POS_INF R_NEG_INF R_RATIONAL R_SPAN R_CHUNKED_BINARY R_CHUNKED_STR_UTF8
     RUD1_MODE_PLAIN RUD1_MODE_SPANS @RUD1_TAG_NAME);
 my @CORE = qw(MAGIC PROTOCOL_VERSION SEREAL_MAGIC_V1 SEREAL_MAGIC_V3 SEREAL_PROTOCOL_MAX PAGE_PERL PAGE_RUD1 PAGE_BITS %PAGE
-    tag_name page_name page_id page_bits varint zigzag);
+    tag_name page_name page_id page_bits varint zigzag INT32);
 
 our @EXPORT_OK   = (@CORE, @SHARED, @PERL, @RUD1);
 our %EXPORT_TAGS = (

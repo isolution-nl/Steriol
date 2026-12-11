@@ -273,7 +273,8 @@ is(Steriol::Decoder::PP->looks_like_steriol(hex2('3df3746c11000001')), '', 'look
 is(Steriol::Decoder::PP->looks_like_sereal(hex2('3df3726c430000')), '', 'looks_like_sereal: zstd before protocol 4 is not');
 
 # the dumper shows the framing, then the body decompressed
-{
+SKIP: {
+    skip('zlib is not available', 2) unless $have{zlib};
     require Steriol::Dump;
     my $doc = Steriol::Encoder::PP->new({ compress => 2, compress_threshold => 0 })->encode([ "abc" x 40 ], { h => 1 });
     my ($text, $err) = Steriol::Dump::dump_steriol($doc);

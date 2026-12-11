@@ -161,15 +161,17 @@ for my $e (@enc) {
 }
 
 # One large structure, its bytes pinned (canonical, so the order is fixed).
+# Each number is of one kind on every perl: 2**53 is an integer on 5.36 and
+# a float on 5.40 and later, so the big integers start from a literal.
 {
     my %big = map {
         ("key$_" => { id => $_, name => "name $_", tags => [ map { "t$_" } 1 .. $_ % 5 ], ratio => $_ / 4,
-                      big => 2**53 + $_, neg => -$_, text => "\x{e9}t\x{e9} $_" })
+                      big => 9007199254740992 + $_, neg => -$_, text => "\x{e9}t\x{e9} $_" })
     } 1 .. 2000;
     my @docs = map { $_->new({ canonical => 1 })->encode(\%big) } 'Steriol::Encoder', 'Steriol::Encoder::PP';
     is($docs[0], $docs[1], 'the large structure: XS and PP alike');
-    is(length $docs[0], 142419, 'the large structure: its length');
-    is(sha256_hex($docs[0]), '82730ccc1124d92c2eaea8fb54b742f9f21b5d8f9951d0c41e7a29d2b38f0776', 'the large structure: its bytes');
+    is(length $docs[0], 142423, 'the large structure: its length');
+    is(sha256_hex($docs[0]), '123543ac33c72b0528bef069a78822de964c96d1e6de7b18afe896ef7fec9cda', 'the large structure: its bytes');
     is_deeply($dec->decode($docs[0]), \%big, 'the large structure: decoded');
 }
 

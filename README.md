@@ -100,7 +100,7 @@ The Sereal protocol version (1 to 7) when `$blob` starts like a raw Sereal docum
 
 - **Integers**
 
-  A number Perl holds as an integer (IV or UV) is written as an integer; a Math::BigInt as an integer of any size. Integers decode as native integers when they fit, else as Math::BigInt. A scalar that is both a string and a number (a string used as a number, a number used as a string, a dualvar) is written as its integer when the string is exactly that signed integer's decimal text (`"42"` with 42), else as its string, as Sereal writes them.
+  A number Perl holds as an integer (IV or UV) is written as an integer; a Math::BigInt as an integer of any size. Integers decode as native integers when they fit, else as Math::BigInt (see ["32-BIT PERLS"](#32-bit-perls) for a perl whose integers have 32 bits). A scalar that is both a string and a number (a string used as a number, a number used as a string, a dualvar) is written as its integer when the string is exactly that signed integer's decimal text (`"42"` with 42), else as its string, as Sereal writes them.
 
 - **Rationals**
 
@@ -121,6 +121,10 @@ The Sereal protocol version (1 to 7) when `$blob` starts like a raw Sereal docum
 - **References**
 
   Array, hash and scalar references, references to references, shared references (REFP), aliases (ALIAS), weak references, cycles and blessed objects are kept. Regexps keep their pattern and flags; v-strings keep their spelling. Code references and globs are refused.
+
+# 32-BIT PERLS
+
+On a perl whose integers (IV, UV) have 32 bits (`$Config{ivsize}` is 4) Steriol builds and works as everywhere else, and a document means the same. An integer item that does not fit the native integers but fits 64 bits decodes as a [Steriol::Int](https://metacpan.org/pod/Steriol::Int), an exact [Math::BigInt](https://metacpan.org/pod/Math::BigInt), in Steriol and Sereal documents alike. A Steriol::Int encodes as the plain integer, also under `format => 'sereal'` (where a Math::BigInt of your own stays an object, as Sereal writes it), so a document from a 64-bit perl decodes there and encodes back to the same bytes. Beyond 64 bits an integer is a Math::BigInt, as on any perl. The u64 and i64 elements of a [Steriol::Packed](https://metacpan.org/pod/Steriol::Packed) are read and written as two 32-bit halves, without `pack`'s `Q`, which such a perl lacks.
 
 # THE RUD1 PAGE
 

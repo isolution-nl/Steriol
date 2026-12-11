@@ -17,10 +17,15 @@
  * the functions say so (STL_Z_MISSING), and the caller names the method
  * in its error.
  *
- * Nothing here touches Perl values.
+ * Nothing here touches Perl values. Include it before perl.h, as
+ * steriol_core.h.
  */
 #ifndef STERIOL_CODEC_H
 #define STERIOL_CODEC_H
+
+#ifdef PERL_REVISION
+#  error "include steriol_codec.h before perl.h"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>

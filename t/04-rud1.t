@@ -5,6 +5,7 @@ use lib "$FindBin::Bin/lib";
 use Steriol::Test qw(show);
 use Steriol::Encoder;
 use Steriol::Decoder;
+use Steriol::Registry ();
 use Steriol::Exact;
 use Steriol::Typed;
 use Steriol::State;
@@ -24,7 +25,8 @@ sub rt ($v) { $dec->decode($enc->encode($v)) }
 is(substr($enc->encode(1), 0, 7), "=\xF3tl\x01\x04\x00", 'header names page 0x04');
 
 # --- values ------------------------------------------------------------------
-is(show(rt($_)), show($_), "integer $_") for 0, -1, 300, -300, ~0, -9223372036854775807 - 1;
+is(show(rt($_)), show($_), "integer $_")    # with 32-bit integers those beyond them are t/21-int.t's
+    for grep { !Steriol::Registry::INT32 || ($_ <= 4294967295 && $_ >= -2147483648) } 0, -1, 300, -300, ~0, -9223372036854775807 - 1;
 is(rt(Math::BigInt->new('1' . '0' x 40)), '1' . '0' x 40, 'big integer');
 is(rt(Math::BigRat->new('-1/3')), '-1/3', 'rational');
 is(rt(9**9**9), 9**9**9, '+oo');

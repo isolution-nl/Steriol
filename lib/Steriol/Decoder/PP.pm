@@ -19,7 +19,11 @@ use Steriol::State;
 use Steriol::Packed;
 use Steriol::Bytes;
 use Steriol::Sint;
+use Steriol::Int ();
 use Steriol::Compress ();
+
+# The largest native IV, by INT32 alone (which agrees with ~0 >> 1).
+use constant IV_MAX => INT32 ? 2147483647 : ~0 >> 1;
 
 our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
@@ -341,7 +345,9 @@ sub _padded_varint ($r) {
         $r->fail("a varint above 64 bits (Sereal's limit)", $start) if $shift > 63;
         my $b = ord substr(${ $r->{b} }, $r->{p}++, 1);
         $r->fail("a varint above 64 bits (Sereal's limit)", $start) if $shift == 63 && ($b & 0x7e);
-        $v |= ($b & 0x7f) << $shift;
+        # with 32-bit integers the high part as a float: too large a length
+        # stays too large, it does not wrap
+        $v = INT32 && $shift >= 25 ? $v + ($b & 0x7f) * 2**$shift : $v | (($b & 0x7f) << $shift);
         $shift += 7;
         last unless $b & 0x80;
     }
@@ -486,15 +492,18 @@ sub _item ($s, $slot, $in_slot, @pads) {
     if ($t <= 0x1f) { $$slot = $t - 32; return }
     if ($t == VARINT) { $$slot = $r->varint; return }
     if ($t == ZIGZAG) {
-        $$slot = $perl || $s->{plain} ? $r->zigzag : Steriol::Sint->new($r->zigzag);
+        my $z = $r->zigzag;
+        $z = Steriol::Int::_of($z) if INT32 && ref $z;
+        $$slot = $perl || $s->{plain} ? $z : Steriol::Sint->new($z);
         return;
     }
     if ($t == NEG_VARINT) {
         my $m = $r->varint;
         $r->fail('NEG_VARINT of 0', $at) if !ref $m && $m == 0;
         $$slot = ref $m ? $m->bneg
-               : $m > (~0 >> 1) ? ($m == (~0 >> 1) + 1 ? -(~0 >> 1) - 1 : Math::BigInt->new("$m")->bneg)
+               : $m > IV_MAX ? ($m == IV_MAX + 1 ? -IV_MAX - 1 : Math::BigInt->new("$m")->bneg)
                : -$m;
+        $$slot = Steriol::Int::_of($$slot) if INT32 && ref $$slot;
         return;
     }
     if ($t == FLOAT)     { $$slot = _float($s, unpack('f<', $r->bytes(4, 'FLOAT')), $at); return }
@@ -634,10 +643,11 @@ sub _float ($s, $x, $at) {
 
 # IEEE binary128, rounded to the nearest double (ties to even).
 sub _binary128 ($bytes) {
-    my ($lo, $hi) = unpack('Q< Q<', $bytes);
-    my $neg  = $hi >> 63;
-    my $e    = ($hi >> 48) & 0x7fff;
-    my $frac = Math::BigInt->new($hi & ((1 << 48) - 1))->blsft(64)->badd(Math::BigInt->new("$lo"));
+    my @w    = unpack('V4', $bytes);    # 32-bit words, low first: no 64-bit integers needed
+    my $neg  = $w[3] >> 31;
+    my $e    = ($w[3] >> 16) & 0x7fff;
+    my $frac = Math::BigInt->new($w[3] & 0xffff);
+    $frac->blsft(32)->badd($w[$_]) for 2, 1, 0;
     my $sign = $neg ? -1 : 1;
     if ($e == 0x7fff) { return _nv($frac->is_zero ? $sign * 9**9**9 : 9**9**9 / 9**9**9) }
     my $sig = $e ? $frac->copy->badd(Math::BigInt->new(1)->blsft(112)) : $frac;
@@ -840,13 +850,14 @@ sub _rational_of ($n, $d) {
 }
 
 # The integer of the bytes of a varint: as it is (mode 0), negated (1) or
-# zigzag decoded (2).
+# zigzag decoded (2); on a perl with 32-bit integers as Steriol::Int::_of
+# gives it.
 sub _big_varint ($bytes, $mode) {
     my $v = Math::BigInt->bzero;
     $v->blsft(7)->badd($_ & 0x7f) for reverse unpack('C*', $bytes);
-    return $v->bneg if $mode == 1;
-    return $v->is_odd ? $v->binc->brsft(1)->bneg : $v->brsft(1) if $mode == 2;
-    return $v;
+    $v->bneg if $mode == 1;
+    $v = $v->is_odd ? $v->binc->brsft(1)->bneg : $v->brsft(1) if $mode == 2;
+    return INT32 ? Steriol::Int::_of($v) : $v;
 }
 
 my %RE_CACHE;

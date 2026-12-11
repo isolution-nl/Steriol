@@ -8,6 +8,7 @@ use Steriol::Test qw(show);
 use Steriol qw(encode_steriol decode_steriol looks_like_steriol);
 use Steriol::Encoder;
 use Steriol::Decoder;
+use Steriol::Registry ();
 use Math::BigInt;
 use Math::BigRat;
 use Scalar::Util qw(weaken isweak refaddr blessed dualvar);
@@ -19,12 +20,50 @@ sub same ($v, $name, $opt = undef) {
 }
 
 # --- scalars ---------------------------------------------------------------
-same($_, "integer $_") for 0, 1, 15, 16, -1, -16, -17, 127, 128, 300, -300,
+# (with 32-bit integers those beyond them are t/21-int.t's)
+same($_, "integer $_") for grep { !Steriol::Registry::INT32 || ($_ <= 4294967295 && $_ >= -2147483648) }
+    0, 1, 15, 16, -1, -16, -17, 127, 128, 300, -300,
     2**31, -2**31, 4294967296, 9223372036854775807, -9223372036854775807 - 1, ~0;
 same($_, "double $_") for 0.5, -0.25, 1e300, 1e-300, 3.141592653589793, 9**9**9, -9**9**9;
 {
     my $nan = rt(9**9**9 / 9**9**9);
     ok($nan != $nan, 'NaN survives on the Perl page');
+    # one NaN on the wire, whatever the platform's bits: the quiet positive
+    # NaN, FLOAT 0x7FC00000 (Steriol::Spec, Floats)
+    my %nan = (
+        'the quiet positive NaN'     => "\0\0\0\0\0\0\xf8\x7f",
+        'a negative NaN (x86)'       => "\0\0\0\0\0\0\xf8\xff",
+        'a NaN with a payload'       => "\x01\0\0\0\0\0\xf8\x7f",
+        'a signalling NaN'           => "\x01\0\0\0\0\0\xf0\x7f",
+        'a negative signalling NaN'  => "\x01\0\0\0\0\0\xf0\xff",
+    );
+    for my $name (sort keys %nan) {
+        my $x = unpack('d<', $nan{$name});
+        for my $format (qw(steriol sereal)) {
+            is(unpack('H*', substr(Steriol::Encoder->new({ format => $format })->encode([$x]), -5)),
+                '220000c07f', "$format: $name is written as the canonical NaN");
+        }
+        my $back = decode_steriol(encode_steriol($x));
+        ok($back != $back, "$name decodes as a NaN");
+    }
+    for my $bytes ("\0\0\xc0\xff", "\x01\0\x80\x7f") {
+        my $x = unpack('f<', $bytes);
+        is(unpack('H*', substr(encode_steriol($x), -5)), '220000c07f', 'a FLOAT NaN '
+            . unpack('H*', $bytes) . ' is written as the canonical NaN');
+    }
+    for my $item ('220000c0ff', '220100807f', '23000000000000f8ff', '23010000000000f07f') {
+        my $doc = substr(encode_steriol(0), 0, -1) . pack('H*', $item);
+        my $back = decode_steriol($doc);
+        ok($back != $back, "the NaN item $item decodes as a NaN");
+    }
+    {
+        require Steriol::Packed;
+        my $neg = unpack('d<', "\0\0\0\0\0\0\xf8\xff");
+        is(unpack('H*', Steriol::Packed->new(f64 => 1, $neg)->bytes), '000000000000f03f000000000000f87f',
+            'Packed f64: a NaN element as the canonical NaN');
+        is(unpack('H*', Steriol::Packed->new(f32 => $neg, 0.5)->bytes), '0000c07f0000003f',
+            'Packed f32: a NaN element as the canonical NaN');
+    }
     my $nz = rt(-0.0);
     is(sprintf('%g', $nz), '-0', 'negative zero survives');
 }
@@ -314,7 +353,8 @@ for my $o ({}, { canonical => 1 }, { freeze_callbacks => 1 }) {
         [ '"-1" used as a number',          $used->('-1'),     '1f' ],
         [ '"12" text used as a number',     $text->('12'),     '0c' ],
         [ '"3" used as float and integer', $both->('3'),      '03' ],
-        [ 'IV_MIN as a string, used',       $used->('-9223372036854775808'), '3c80808080808080808001' ],
+        [ 'IV_MIN as a string, used',       $used->(Steriol::Registry::INT32 ? '-2147483648' : '-9223372036854775808'),
+            Steriol::Registry::INT32 ? '3c8080808008' : '3c80808080808080808001' ],
         [ '42 used as a string',           do { my $x = 42; my $y = "$x"; $x }, '202a' ],
         [ '"042" used',                     $used->('042'),    '63303432' ],
         [ '" 42" used',                     $used->(' 42'),    '63203432' ],

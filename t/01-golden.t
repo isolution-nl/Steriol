@@ -14,11 +14,16 @@ use Steriol::State;
 use Steriol::Packed;
 use Steriol::Bytes;
 use Steriol::Hash::Ordered;
+use Steriol::Int;
+use Steriol::Registry ();
 
 # Every t/data/*.hex file is a document with the value it was made from:
 # the value must encode to exactly these bytes, and the bytes must decode
 # to a value of the same shape. A file without a value line holds a
 # document the encoders never write (a note says what): it is decoded only.
+# On a perl with 32-bit integers a file's value32 and show32, where it has
+# them, take the place of value and show: the same bytes from a
+# Steriol::Int, and a Steriol::Int back.
 my @files = sort glob "$FindBin::Bin/data/*.hex";
 ok(@files >= 40, scalar(@files) . ' golden files');
 
@@ -26,6 +31,7 @@ for my $file (@files) {
     my ($name) = $file =~ m{([^/]+)\.hex\z};
     my $g = read_hex_file($file);
     my %opt = map { split /\s*=>\s*/ } split /\s*,\s*/, $g->{options} // '';
+    if (Steriol::Registry::INT32) { $g->{$_} = $g->{"${_}32"} // $g->{$_} for qw(value show) }
     if (defined $g->{value}) {
         my $value = eval "use v5.36; use feature 'refaliasing'; no warnings; $g->{value}";
         die "$name: $@" if $@;

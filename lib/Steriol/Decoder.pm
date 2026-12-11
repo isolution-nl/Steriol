@@ -175,6 +175,14 @@ same way with their own C<max_recursion_depth>. Sereal's decoder counts
 the same levels, but refuses at its limit itself: its limit N allows
 N - 1 levels.
 
+The XS backend goes one C function deeper for each level, and a thread's
+C stack may be small (Cygwin's is). Where a document would take more
+than STERIOL_STACK_BUDGET bytes of it (256 KiB unless set at build time,
+see INSTALL), the pure-Perl backend decodes it instead, with the same
+result; THAW methods that already ran for it run again. A document of
+at most 512 bytes cannot nest that deep with a sane C compiler's frames;
+if it did, it is refused with an error saying so.
+
 =item C<max_num_hash_entries>, C<max_num_array_entries>, C<max_string_length>
 
 Limits on hash and array sizes and string lengths in bytes; 0, the

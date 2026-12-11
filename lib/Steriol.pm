@@ -175,7 +175,8 @@ Sereal document, else the empty string.
 
 A number Perl holds as an integer (IV or UV) is written as an integer; a
 Math::BigInt as an integer of any size. Integers decode as native
-integers when they fit, else as Math::BigInt.
+integers when they fit, else as Math::BigInt (see L</"32-BIT PERLS">
+for a perl whose integers have 32 bits).
 A scalar that is both a string and a number (a string used as a number,
 a number used as a string, a dualvar) is written as its integer when the
 string is exactly that signed integer's decimal text (C<"42"> with 42),
@@ -212,6 +213,20 @@ objects are kept. Regexps keep their pattern and flags; v-strings keep
 their spelling. Code references and globs are refused.
 
 =back
+
+=head1 32-BIT PERLS
+
+On a perl whose integers (IV, UV) have 32 bits (C<$Config{ivsize}> is 4)
+Steriol builds and works as everywhere else, and a document means the
+same. An integer item that does not fit the native integers but fits 64
+bits decodes as a L<Steriol::Int>, an exact L<Math::BigInt>, in Steriol
+and Sereal documents alike. A Steriol::Int encodes as the plain integer,
+also under C<< format => 'sereal' >> (where a Math::BigInt of your own stays
+an object, as Sereal writes it), so a document from a 64-bit perl decodes
+there and encodes back to the same bytes. Beyond 64 bits an integer is a
+Math::BigInt, as on any perl. The u64 and i64 elements of a
+L<Steriol::Packed> are read and written as two 32-bit halves, without
+C<pack>'s C<Q>, which such a perl lacks.
 
 =head1 THE RUD1 PAGE
 

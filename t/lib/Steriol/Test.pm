@@ -35,6 +35,7 @@ sub show ($data) {
         my $class = blessed $v;
         if (defined $class) {
             return "BigRat($v)"  if $v->isa('Math::BigRat');
+            return "Int($v)"     if $v->isa('Steriol::Int');
             return "BigInt($v)"  if $v->isa('Math::BigInt');
             return "Exact($v)"   if $class eq 'Steriol::Exact';
             return 'Bytes(' . $walk->($v->bytes) . ')' if $class eq 'Steriol::Bytes';

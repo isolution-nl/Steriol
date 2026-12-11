@@ -5,14 +5,19 @@ use strict;
 use warnings;
 use Carp ();
 use Math::BigInt ();
+use Steriol::Registry ();
+use Steriol::Int ();
 
 our $VERSION = '0.003';
 $Carp::Internal{ +__PACKAGE__ }++;
 
-# A strict UTF-8 sequence: shortest forms, no surrogates, nothing above U+10FFFF.
-my $UTF8 = qr/\G(?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]
+# A run of strict UTF-8: shortest forms, no surrogates, nothing above
+# U+10FFFF. At most 4096 steps a match (a step is an ASCII run or one
+# character): perls before 5.38 stop a repeated group at 65534 steps,
+# with a warning, and a longer string would look invalid there.
+my $UTF8 = qr/\G(?:[\x00-\x7F]++|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]
     |[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]
-    |\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})*/x;
+    |\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}){1,4096}/x;
 
 sub new ($class, %a) {
     my $self = bless {
@@ -57,7 +62,8 @@ sub bytes ($self, $n, $what = 'string') {
 }
 
 # An unsigned varint of any size: a native integer, or a Math::BigInt
-# above 2**64 - 1. An overlong varint is rejected.
+# above the native ones (above 2**64 - 1; on a perl with 32-bit integers a
+# Steriol::Int above 2**32 - 1). An overlong varint is rejected.
 sub varint ($self) {
     my $start = $self->{p};
     my $buf   = $self->{b};
@@ -72,6 +78,11 @@ sub varint ($self) {
     if ($n == 1) { return ord(substr($$buf, $start, 1)) }
     my @b = unpack('C*', substr($$buf, $start, $n));
     $self->fail('overlong varint', $start) if $b[-1] == 0;
+    if (Steriol::Registry::INT32 && $n > 4 && ($n < 10 || ($n == 10 && $b[-1] <= 1))) {
+        my $v = Math::BigInt->bzero;
+        $v->blsft(7)->badd($b[$_] & 0x7f) for reverse 0 .. $#b;
+        return Steriol::Int::_of($v);
+    }
     if ($n < 10 || ($n == 10 && $b[-1] <= 1)) {
         my $v = 0;
         $v |= ($b[$_] & 0x7f) << (7 * $_) for 0 .. $#b;
@@ -113,7 +124,7 @@ sub utf8 ($self, $n, $unchecked = 0) {
     my $s     = $self->bytes($n);
     $self->{utf8_bad} = undef;
     if ($s =~ /[\x80-\xFF]/) {
-        $s =~ /$UTF8/g;
+        1 while $s =~ /$UTF8/gc;
         my $ok = CORE::pos($s) // 0;
         if ($ok < $n) {
             $self->fail('invalid UTF-8', $start + $ok) unless $unchecked;
@@ -200,7 +211,8 @@ The next byte, without and with consuming it.
 =head2 varint
 
 An unsigned varint of any size: a native integer, or a L<Math::BigInt>
-above 2**64 - 1. An overlong varint (a last byte of 0 after the first) is
+above 2**64 - 1 (on a perl with 32-bit integers a L<Steriol::Int> above
+2**32 - 1, up to 2**64 - 1). An overlong varint (a last byte of 0 after the first) is
 rejected.
 
 =head2 count

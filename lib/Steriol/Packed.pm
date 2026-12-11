@@ -4,6 +4,9 @@ use v5.36;
 use strict;
 use warnings;
 use Carp ();
+use Steriol::Registry ();
+use Steriol::Int ();
+use Math::BigInt ();
 
 our $VERSION = '0.003';
 
@@ -15,11 +18,40 @@ our %TYPES = (
     i16 => [ 's<', 2, -32768, 32767 ],
     u32 => [ 'L<', 4, 0, 4294967295 ],
     i32 => [ 'l<', 4, -2147483648, 2147483647 ],
-    u64 => [ 'Q<', 8, 0, 18446744073709551615 ],
-    i64 => [ 'q<', 8, -9223372036854775808, 9223372036854775807 ],
+    u64 => [ 'Q<', 8, 0, '18446744073709551615' ],    # strings: exact on any perl
+    i64 => [ 'q<', 8, '-9223372036854775808', '9223372036854775807' ],
     f32 => [ 'f<', 4 ],
     f64 => [ 'd<', 8 ],
 );
+
+# On a perl with 32-bit integers, u64 and i64 elements go as two 32-bit
+# halves, low first, never with pack's 'Q' (which such a perl lacks); an
+# element beyond the native integers is a Steriol::Int.
+sub _halves ($type) {
+    return Steriol::Registry::INT32 && ($type eq 'u64' || $type eq 'i64');
+}
+
+my $TWO64 = Math::BigInt->new('18446744073709551616');
+
+sub _pack64 (@values) {
+    return join q(), map {
+        my $b = Math::BigInt->new("$_");
+        $b->badd($TWO64) if $b->is_neg;
+        my ($hi, $lo) = $b->copy->bdiv(4294967296);
+        pack('V2', $lo->numify, $hi->numify);
+    } @values;
+}
+
+sub _unpack64 ($signed, $bytes) {
+    my @w = unpack('V*', $bytes);
+    my @out;
+    while (my ($lo, $hi) = splice @w, 0, 2) {
+        my $b = Math::BigInt->new($hi)->blsft(32)->badd($lo);
+        $b->bsub($TWO64) if $signed && $hi >= 2147483648;
+        push @out, Steriol::Int::_of($b);
+    }
+    return @out;
+}
 
 sub _type ($t) {
     return $TYPES{ $t // '' }
@@ -30,12 +62,15 @@ sub _type ($t) {
 sub new ($class, $type, @values) {
     my $ty = _type($type);
     my ($fmt, $size, $min, $max) = @$ty;
+    my $halves = _halves($type);
     for my $i (0 .. $#values) {
         my $v = $values[$i];
         Carp::croak("Steriol::Packed: element $i is undef") unless defined $v;
         if (defined $min) {
             Carp::croak("Steriol::Packed: element $i ('$v') is not an integer in the range of $type")
-                unless $v =~ /\A-?[0-9]+\z/ && $v >= $min && $v <= $max;
+                unless $v =~ /\A-?[0-9]+\z/
+                && ($halves ? Math::BigInt->new("$v")->bcmp("$min") >= 0 && Math::BigInt->new("$v")->bcmp("$max") <= 0
+                            : $v >= $min && $v <= $max);
         }
         elsif ($v == $v) {    # not NaN: must survive the round trip
             my $back = unpack($fmt, pack($fmt, $v));
@@ -43,7 +78,12 @@ sub new ($class, $type, @values) {
                 unless $back == $v;
         }
     }
-    my $bytes = pack("($fmt)*", @values);
+    my $bytes = $halves ? _pack64(@values) : pack("($fmt)*", @values);
+    # every NaN as the canonical one, the quiet positive NaN (Steriol::Spec)
+    if (!defined $min && grep { $_ != $_ } @values) {
+        my $nan = $size == 4 ? "\x00\x00\xc0\x7f" : "\x00\x00\x00\x00\x00\x00\xf8\x7f";
+        $bytes = join q(), map { $_ != $_ ? $nan : pack($fmt, $_) } @values;
+    }
     return bless { type => $type, count => scalar(@values), bytes => $bytes }, $class;
 }
 
@@ -61,6 +101,7 @@ sub count ($self) { $self->{count} }
 sub bytes ($self) { $self->{bytes} }
 
 sub list ($self) {
+    return _unpack64($self->{type} eq 'i64', $self->{bytes}) if _halves($self->{type});
     my $fmt = $TYPES{ $self->{type} }[0];
     return unpack("($fmt)*", $self->{bytes});
 }
@@ -101,7 +142,10 @@ L</new> refuses a value that the element type cannot hold exactly: an
 integer out of range, a fraction for an integer type, or a number that
 C<f32> would round. Float elements are raw IEEE data, so infinities and
 NaN are allowed in them (unlike C<DOUBLE> on the rud1 page, see
-L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">).
+L<Steriol::Spec/"THE RUD1 PAGE (plugin 1)">). L</new> writes every NaN as
+the one canonical NaN, the quiet positive one (C<0x7FC00000> as C<f32>,
+C<0x7FF8000000000000> as C<f64>), whatever bits the platform gave it;
+L</from_bytes> keeps the bytes as they are.
 
 =head1 METHODS
 
@@ -130,7 +174,10 @@ The little-endian bytes.
 
 =head2 list
 
-The elements as Perl numbers.
+The elements as Perl numbers. On a perl whose integers have 32 bits, a
+C<u64> or C<i64> element beyond them is a L<Steriol::Int> (an exact
+L<Math::BigInt>), and L</new> takes one as well; these elements are read
+and written as two 32-bit halves there, without C<pack>'s C<Q>.
 
 =head2 element_size
 

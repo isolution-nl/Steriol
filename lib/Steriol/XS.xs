@@ -20,14 +20,17 @@
  * Only the interpreter thread touches Perl values. Worker threads (see
  * steriol_core.h) only check the UTF-8 of large strings when decoding.
  */
+/* The Perl-free core first: perl.h may make malloc and free macros that
+ * need the interpreter (PERL_IMPLICIT_SYS, Windows); the core must have
+ * the C library's own. */
+#include <float.h>
+#include "steriol_core.h"
+#include "steriol_codec.h"
+
 #define PERL_NO_GET_CONTEXT
 #include "EXTERN.h"
 #include "perl.h"
 #include "XSUB.h"
-
-#include <float.h>
-#include "steriol_core.h"
-#include "steriol_codec.h"
 
 /* ------------------------------------------------------------------ */
 /* Tags                                                               */
@@ -67,6 +70,33 @@
 #define T_SHORT_BINARY  0x60
 #define T_TRACK         0x80
 
+/* A perl whose integers (IV, UV) have 32 bits: an integer item beyond them
+ * but within 64 bits decodes as a Steriol::Int (Steriol, "32-BIT PERLS"),
+ * which the reference code makes. STERIOL_INT32=1 on a 64-bit perl tries
+ * it out. */
+#ifndef STERIOL_INT32
+#  define STERIOL_INT32 (IVSIZE < 8)
+#endif
+#define INT32_UMAX ((uint64_t)0xFFFFFFFFu)    /* the largest native VARINT, ZIGZAG varint */
+#define INT32_NMAX ((uint64_t)0x80000000u)    /* the largest native NEG_VARINT */
+
+/* The C stack: the XS backend recurses once per level of nesting, and a
+ * thread's stack may be small (Cygwin's and Windows' main threads, macOS's
+ * other threads). Past STERIOL_STACK_BUDGET bytes of it below where a call
+ * started, the document is made by the reference code (which keeps its
+ * levels on the heap) from the start instead. */
+#ifndef STERIOL_STACK_BUDGET
+#  define STERIOL_STACK_BUDGET (256 * 1024)
+#endif
+
+STL_INLINE size_t
+stack_used(const char *base)
+{
+    char here;
+    uintptr_t a = (uintptr_t)base, b = (uintptr_t)&here;
+    return a > b ? a - b : b - a;
+}
+
 #define X_DECLARE       0x01
 #define X_VSTRING_BIN   0x26
 #define X_VSTRING_UTF8  0x27
@@ -100,6 +130,7 @@ typedef struct {
     IV  enc_handoff, enc_error, dec_handoff, dec_error;
     SV *k_xs, *k_consumed;    /* shared keys: their hashes made once */
     void *dec_spare;          /* a decoder state to reuse (dec_t) */
+    void *guard;              /* the decode_guarded run going on (dguard) */
 } my_cxt_t;
 START_MY_CXT
 #define STAT_INC(f) STMT_START { dMY_CXT; MY_CXT.f++; } STMT_END
@@ -274,7 +305,6 @@ typedef struct {
     stl_map   cinfo;      /* stash => class facts (a), class offset (c) */
     stl_smap  strs;       /* key and string table: offsets of earlier strings */
     stl_smap  astrs;      /* aliased_dedupe_strings: strings in slots */
-    stl_map   heks;       /* a shared hash key (HEK) => offset of its string (c); the HEK, held (p) */
     char     *scratch;    /* for upgrading Latin-1 to UTF-8 */
     STRLEN    scratch_cap;
     frame    *fr;
@@ -286,6 +316,8 @@ typedef struct {
     SV      **wpath;
     size_t   *wpos;       /* where their WEAKEN is */
     size_t    nweak, capweak;
+    const char *stack_base;    /* where the call started (stack_used) */
+    int       deep;       /* past STERIOL_STACK_BUDGET: the reference code makes it */
 } enc_t;
 
 static void
@@ -310,9 +342,6 @@ enc_free(pTHX_ enc_t *s)
     stl_map_free(&s->cinfo);
     stl_smap_free(&s->strs);
     stl_smap_free(&s->astrs);
-    for (i = 0; i < s->heks.cap; i++)
-        if (s->heks.t[i].key && s->heks.t[i].p) unshare_hek((HEK *)s->heks.t[i].p);
-    stl_map_free(&s->heks);
     free(s->scratch);
     s->scratch = NULL;
     free(s->fr);
@@ -465,6 +494,14 @@ fail_depth(pTHX_ enc_t *s)
  * refuses a document that goes deeper than max_recursion_depth: the
  * encoders count the same, so what they write the same decoder reads */
 #define ENTER_E(s, d) STMT_START { if (STL_UNLIKELY((d) > (s)->o->maxd)) fail_depth(aTHX_ s); } STMT_END
+
+/* At the top of each function a level of nesting goes through: past the
+ * stack budget nothing more is written (deep set), every level returns, and
+ * encode_doc hands the data to the reference code. */
+#define STACK_GUARD_E(s) STMT_START {                                                  \
+        if (STL_UNLIKELY((s)->deep)) return;                                             \
+        if (STL_UNLIKELY(stack_used((s)->stack_base) > STERIOL_STACK_BUDGET)) { (s)->deep = 1; return; } \
+    } STMT_END
 
 static void
 r_fail(pTHX_ enc_t *s, SV *what)
@@ -667,7 +704,10 @@ emit_sv_int(pTHX_ enc_t *s, SV *v)
 }
 
 /* A double: FLOAT when it is a float exactly (bit for bit, through a
- * float and back), else DOUBLE. Little endian either way. */
+ * float and back), else DOUBLE. Little endian either way. Every NaN is
+ * the one canonical NaN, the quiet positive one: FLOAT 0x7FC00000 (the
+ * double 0x7FF8000000000000), whatever bits the platform gave it (x86
+ * makes its NaNs negative). */
 static void
 emit_double(pTHX_ enc_t *s, NV nv)
 {
@@ -676,7 +716,13 @@ emit_double(pTHX_ enc_t *s, NV nv)
     unsigned char *o;
     NEED(s, 9);
     o = (unsigned char *)s->ob.p + s->ob.len;
-    if (d != d || (d >= -FLT_MAX && d <= FLT_MAX) || d == (double)NV_INF || d == -(double)NV_INF) {
+    if (d != d) {
+        static const unsigned char nan[5] = { T_FLOAT, 0x00, 0x00, 0xc0, 0x7f };
+        memcpy(o, nan, 5);
+        s->ob.len += 5;
+        return;
+    }
+    if ((d >= -FLT_MAX && d <= FLT_MAX) || d == (double)NV_INF || d == -(double)NV_INF) {
         float f = (float)d;
         double back = (double)f;
         if (memcmp(&back, &d, 8) == 0) {
@@ -701,16 +747,23 @@ emit_double(pTHX_ enc_t *s, NV nv)
     s->ob.len += 9;
 }
 
-/* A Math::BigInt (or on the rud1 page a Math::BigRat) value: its item, as
- * the reference code makes it. */
+/* A Math::BigInt (or on the rud1 page a Math::BigRat, in a Sereal document
+ * a Steriol::Int) value: its item, as the reference code makes it. */
 static void
 emit_big(pTHX_ enc_t *s, SV *v)
 {
     SV *args[2], *out[1];
-    args[0] = v;
-    args[1] = s->o->page == PAGE_RUD1 ? &PL_sv_yes : &PL_sv_no;
-    pp_call(aTHX_ "Steriol::Encoder::PP::_big_item", args, 2, out, 1);
-    sv_2mortal(out[0]);
+    if (s->o->sereal) {
+        pp_call(aTHX_ "Steriol::Encoder::PP::_sereal_int_item", &v, 1, out, 1);
+        sv_2mortal(out[0]);
+        if (!SvOK(out[0])) ENC_FAIL(s, "the %" SVf " %" SVf " does not fit 64 bits, Sereal's limit", SVfARG(class_name(aTHX_ SvSTASH(SvRV(v)))), SVfARG(v));
+    }
+    else {
+        args[0] = v;
+        args[1] = s->o->page == PAGE_RUD1 ? &PL_sv_yes : &PL_sv_no;
+        pp_call(aTHX_ "Steriol::Encoder::PP::_big_item", args, 2, out, 1);
+        sv_2mortal(out[0]);
+    }
     if (!SvOK(out[0])) R_FAILS(s, "NaN");
     {
         STRLEN n;
@@ -734,6 +787,8 @@ class_info(pTHX_ enc_t *s, SV *rv, HV *stash, stl_ent **ent)
             && ((sv_derived_from_pvn(rv, "Math::BigInt", 12, 0) && !sv_derived_from_pvn(rv, "Math::BigFloat", 14, 0))
                 || (rud1 && sv_derived_from_pvn(rv, "Math::BigRat", 12, 0))))
             f |= CI_VALUE;
+        else if (s->o->sereal && sv_derived_from_pvn(rv, "Steriol::Int", 12, 0))
+            f |= CI_VALUE;    /* but a Steriol::Int: the plain integer */
         if (gv_fetchmeth_pvn(stash, "FREEZE", 6, -1, 0)) f |= CI_FREEZE;
         if (name) {
             if (strEQ(name, "Steriol::Bytes")) f |= CI_BYTES;
@@ -819,7 +874,7 @@ hkey_cmp(const void *pa, const void *pb)
 /* Fills k with a key: p, n as Perl holds it (utf8: UTF-8; wasutf8: a
  * text key Perl stored as Latin-1). */
 static void
-hkey_set(hkey *k, const char *p, STRLEN n, int utf8, int wasutf8, int mode)
+hkey_set(pTHX_ hkey *k, const char *p, STRLEN n, int utf8, int wasutf8, int mode)
 {
     STRLEN i, m = 0;
     k->mode = mode;
@@ -878,7 +933,7 @@ klist_push(pTHX_ enc_t *s, SSize_t n)
 }
 
 static void
-klist_pop(enc_t *s)
+klist_pop(pTHX_ enc_t *s)
 {
     klist *k = s->kl;
     SSize_t j;
@@ -1065,7 +1120,7 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
                 if (!k) k = &PL_sv_undef;
                 kp = SvPV(k, kn);
                 he = hv_fetch_ent(vals, k, 1, 0);
-                hkey_set(&ks[i], kp, kn, SvUTF8(k) ? 1 : 0, 0, 0);
+                hkey_set(aTHX_ &ks[i], kp, kn, SvUTF8(k) ? 1 : 0, 0, 0);
                 s->kl->n = i + 1;
                 ks[i].he = NULL;
                 ks[i].val = ks[i].slot = HeVAL(he);
@@ -1095,7 +1150,7 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
                 HE *fe = hv_fetch_ent(hv, k, 0, 0);
                 STRLEN kn;
                 const char *kp = SvPV(k, kn);
-                hkey_set(&ks[i], kp, kn, SvUTF8(k) ? 1 : 0, 0, mode);
+                hkey_set(aTHX_ &ks[i], kp, kn, SvUTF8(k) ? 1 : 0, 0, mode);
                 s->kl->n = i + 1;
                 ks[i].he = NULL;
                 ks[i].val = keep(aTHX_ s, newSVsv(fe ? HeVAL(fe) : &PL_sv_undef));
@@ -1114,7 +1169,7 @@ hash_entries(pTHX_ enc_t *s, HV *hv, int mode, SSize_t *count)
         while ((he = hw_next(aTHX_ &w, hv)) && i < n) {
             const char *kp = HeKEY(he);
             if (guard) kp = SvPVX(keep(aTHX_ s, newSVpvn(kp, HeKLEN(he))));
-            hkey_set(&ks[i], kp, HeKLEN(he), HeKUTF8(he) ? 1 : 0, HeKWASUTF8(he) ? 1 : 0, mode);
+            hkey_set(aTHX_ &ks[i], kp, HeKLEN(he), HeKUTF8(he) ? 1 : 0, HeKWASUTF8(he) ? 1 : 0, mode);
             s->kl->n = i + 1;
             ks[i].he = guard ? NULL : he;
             ks[i].val = ks[i].slot = HeVAL(he);
@@ -1149,22 +1204,13 @@ emit_key(pTHX_ enc_t *s, const char *p, STRLEN n, int utf8)
 }
 
 /* The key of a hash entry whose keys Perl shares (one HEK for equal keys):
- * a repeated key is found by the HEK's address, without hashing its bytes.
- * The first time goes through the key table, so the bytes are those
- * emit_key writes; the HEK is held to the end, so its address stays its. */
+ * through the key table, as emit_key. (Finding a repeated key by the HEK's
+ * address would need the HEK held to the end, an SV per key: measured
+ * slower than hashing its bytes.) */
 STL_INLINE void
 emit_hek(pTHX_ enc_t *s, HEK *hek)
 {
-    stl_ent *e = stl_map_find(&s->heks, (uint64_t)PTR2UV(hek));
-    uint64_t off;
-    if (e) {
-        put_tag_varint(aTHX_ s, T_COPY, e->c);
-        return;
-    }
-    off = emit_shared_string(aTHX_ s, HEK_KEY(hek), HEK_LEN(hek), HEK_UTF8(hek) ? 1 : 0, 1);
-    e = map_get(aTHX_ &s->heks, hek);
-    e->c = off;
-    e->p = share_hek_hek(hek);
+    (void)emit_shared_string(aTHX_ s, HEK_KEY(hek), HEK_LEN(hek), HEK_UTF8(hek) ? 1 : 0, 1);
 }
 
 /* --- the Perl page ------------------------------------------------------ */
@@ -1555,6 +1601,7 @@ emit_av(pTHX_ enc_t *s, AV *av, int longform, uint64_t reg, IV depth)
 {
     int tied = is_tied((SV *)av);
     SSize_t n = tied ? av_len(av) + 1 : AvFILLp(av) + 1;
+    STACK_GUARD_E(s);
     if (!tied && n && GUARD(s)) {
         /* FREEZE methods may change the data: the elements as they are now */
         AV *snap = (AV *)keep(aTHX_ s, (SV *)newAV());
@@ -1593,6 +1640,7 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
     hkey *ks = NULL;
     HE *few[16];
     SSize_t nfew = -1;
+    STACK_GUARD_E(s);
     if (tied || s->o->sort_keys || GUARD(s)) {
         if (!tied && !GUARD(s) && s->o->sort_keys == 1 && !SvMAGICAL((SV *)hv)
             && (n = (SSize_t)HvUSEDKEYS(hv)) < 16)
@@ -1653,7 +1701,7 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
                 ENC_FAILS(s, "a hash changed while it was written");
         }
         FR_POP(s);
-        klist_pop(s);
+        klist_pop(aTHX_ s);
         return;
     }
     {
@@ -1671,10 +1719,10 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
             if (STL_UNLIKELY(HeKWASUTF8(he))) {
                 /* Latin-1 stored, text to Perl: written as UTF-8 */
                 hkey *k = klist_push(aTHX_ s, 1);
-                hkey_set(k, HeKEY(he), HeKLEN(he), 0, 1, 0);
+                hkey_set(aTHX_ k, HeKEY(he), HeKLEN(he), 0, 1, 0);
                 s->kl->n = 1;
                 emit_key(aTHX_ s, k->raw, k->rawlen, 1);
-                klist_pop(s);
+                klist_pop(aTHX_ s);
             }
             else if (shared) emit_hek(aTHX_ s, HeKEY_hek(he));
             else emit_key(aTHX_ s, HeKEY(he), HeKLEN(he), HeKUTF8(he) ? 1 : 0);
@@ -1694,6 +1742,7 @@ emit_hv(pTHX_ enc_t *s, HV *hv, int longform, uint64_t reg, IV depth)
 static void
 emit(pTHX_ enc_t *s, SV *v, SV *slot, IV depth)
 {
+    STACK_GUARD_E(s);
     if (STL_UNLIKELY(SvGMAGICAL(v))) v = plain_value(aTHX_ s, v);
     if (slot) {
         if (may_repeat(aTHX_ slot) && !SvIMMORTAL(slot)) {
@@ -1729,7 +1778,7 @@ emit(pTHX_ enc_t *s, SV *v, SV *slot, IV depth)
                 const unsigned char *t = (const unsigned char *)s->ob.p + s->base + at - 1;
                 if ((*t & 0x7f) == T_COPY) {
                     const unsigned char *q = t + 1;
-                    uint64_t o;
+                    uint64_t o = 0;    /* our own varint: always read; 0 for the compiler */
                     stl_varint_get(&q, (const unsigned char *)s->ob.p + s->ob.len, &o);
                     t = (const unsigned char *)s->ob.p + s->base + o - 1;
                 }
@@ -1919,8 +1968,14 @@ r_exact_double(pTHX_ enc_t *s, double x)
     /* RATIONAL: numerator +-mant (below 2**53), denominator 2**-k */
     NEED(s, 1);
     PUT(s, R_RATIONAL);
-    if (neg) emit_int(aTHX_ s, -(IV)mant, 0, 0);
-    else emit_int(aTHX_ s, 0, mant, 1);
+    /* as put_int would, but from 64 bits on any perl */
+    NEED(s, 1 + STL_VARINT_MAX);
+    if (!neg && mant < 16) PUT(s, mant);
+    else if (neg && mant <= 16) PUT(s, 32 - (int)mant);
+    else {
+        PUT(s, neg ? T_NEG_VARINT : T_VARINT);
+        s->ob.len = (char *)stl_varint_put((unsigned char *)s->ob.p + s->ob.len, mant) - s->ob.p;
+    }
     if (-k < 4) { NEED(s, 1); PUT(s, 1u << -k); }
     else {
         NEED(s, 1 + 160);
@@ -2130,7 +2185,7 @@ r_emit_ref(pTHX_ enc_t *s, SV *v, SV *rv, IV depth)
             r_emit(aTHX_ s, k->val, depth + 1);
         }
         FR_POP(s);
-        klist_pop(s);
+        klist_pop(aTHX_ s);
         return;
     }
     case 3:
@@ -2148,6 +2203,7 @@ r_emit(pTHX_ enc_t *s, SV *v, IV depth)
 {
     SV *rv;
     uint64_t key = 0;
+    STACK_GUARD_E(s);
     if (STL_UNLIKELY(SvGMAGICAL(v))) v = plain_value(aTHX_ s, v);
     if (!SvROK(v)) {
         U32 f = SvFLAGS(v);
@@ -2182,13 +2238,14 @@ r_emit(pTHX_ enc_t *s, SV *v, IV depth)
 
 /* --- documents -------------------------------------------------------- */
 
-/* Encodes one body into s->ob, from s->base. */
+/* Encodes one body into s->ob, from s->base. With deep set it is unfinished: the
+ * reference code is to make the document. */
 static void
 enc_body(pTHX_ enc_t *s, SV *data)
 {
     if (s->o->page == PAGE_RUD1) { r_emit(aTHX_ s, data, 0); return; }
     emit(aTHX_ s, data, NULL, 0);
-    weak_check(aTHX_ s);
+    if (!s->deep) weak_check(aTHX_ s);
 }
 
 static void
@@ -2268,11 +2325,13 @@ compress_doc(pTHX_ const enc_opt *o, SV *out, STRLEN base)
     return z;
 }
 
-/* The whole document. */
+/* The whole document; NULL when it nests too deep for the C stack
+ * (STERIOL_STACK_BUDGET): the reference code is to make it. */
 static SV *
 encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
 {
     enc_t *s, *h;
+    char base;    /* where the C stack is now: stack_used */
     SV *out = sv_2mortal(newSV(o->hint > 64 ? o->hint : 64));
     SV *hout = NULL;
     ENTER;
@@ -2289,11 +2348,14 @@ encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
         SvPOK_only(hout);
         SvCUR_set(hout, 0);
         enc_init(aTHX_ h, o, hout);
+        h->stack_base = &base;
         enc_body(aTHX_ h, header);
+        if (h->deep) { LEAVE; return NULL; }
         SvCUR_set(hout, h->ob.len);
         enc_free(aTHX_ h);
     }
     enc_init(aTHX_ s, o, out);
+    s->stack_base = &base;
     NEED(s, 16);
     if (o->sereal) {
         memcpy(s->ob.p, "=\xF3rl\x07", 5);    /* Sereal 7: no page byte */
@@ -2315,6 +2377,7 @@ encode_doc(pTHX_ const enc_opt *o, SV *data, SV *header)
     else PUT(s, 0);
     s->base = s->ob.len;
     enc_body(aTHX_ s, data);
+    if (s->deep) { LEAVE; return NULL; }
     SvCUR_set(out, s->ob.len);
     *SvEND(out) = '\0';
     /* one buffer for documents of a size; a much smaller one gives the rest back */
@@ -2381,6 +2444,8 @@ typedef struct {
     struct kc_ent { uint64_t off; SV *sv; } *kc;   /* COPY keys: shared-key SVs by offset */
     uint64_t             kcused;    /* a bit per kc entry in use */
     size_t               nsbused;   /* sbits blocks made */
+    const char          *stack_base; /* where the call started (stack_used) */
+    struct dguard       *guard;      /* the decode_guarded run, or NULL */
 } dec_t;
 
 static void
@@ -2416,7 +2481,7 @@ dec_reset(pTHX_ dec_t *s)
 
 /* A cleared decoder state's own memory. */
 static void
-dec_free_mem(dec_t *s)
+dec_free_mem(pTHX_ dec_t *s)
 {
     free(s->weak);
     free(s->weakat);
@@ -2439,7 +2504,7 @@ dec_free_destructor(pTHX_ void *p)
         MY_CXT.dec_spare = s;
         return;
     }
-    dec_free_mem(s);
+    dec_free_mem(aTHX_ s);
 }
 
 /* At the interpreter's end (perl_destruct): the spare state is freed. */
@@ -2449,7 +2514,7 @@ dec_spare_free(pTHX_ void *p)
     dMY_CXT;
     PERL_UNUSED_ARG(p);
     if (MY_CXT.dec_spare) {
-        dec_free_mem((dec_t *)MY_CXT.dec_spare);
+        dec_free_mem(aTHX_ (dec_t *)MY_CXT.dec_spare);
         MY_CXT.dec_spare = NULL;
     }
 }
@@ -2501,11 +2566,38 @@ peek(pTHX_ dec_t *s)
     return *s->p;
 }
 
+/* The decoder's arguments and result, through decode_guarded's eval. */
+struct dguard {
+    const dec_opt       *o;
+    const unsigned char *buf;
+    size_t               len;
+    int                  want_body, want_header, stream;
+    SV                 **data, **header;
+    size_t              *consumed;
+    int                  st;      /* decode_doc's result */
+    int                  deep;    /* past the stack budget: the reference code is to do it */
+    const char          *base;
+};
+
+/* Past the stack budget: inside decode_guarded the document goes to the
+ * reference code; elsewhere (a document too short for decode_guarded,
+ * which cannot nest this deep with frames of a sane size) an error. */
+static void
+deep_trip(pTHX_ dec_t *s, const unsigned char *at)
+{
+    if (s->guard) {
+        s->guard->deep = 1;
+        croak("Steriol: the C stack is short");    /* decode_guarded catches it */
+    }
+    DFAIL(s, at, "nesting too deep for the C stack (%" IVdf " levels)", s->depth);
+}
+
 STL_INLINE void
 enter(pTHX_ dec_t *s, const unsigned char *at)
 {
     if (STL_UNLIKELY(++s->depth > s->o->maxd))
         DFAIL(s, at, "nesting deeper than max_recursion_depth (%" IVdf ")", s->o->maxd);
+    if (STL_UNLIKELY(stack_used(s->stack_base) > STERIOL_STACK_BUDGET)) deep_trip(aTHX_ s, at);
 }
 
 #define LEAVE_D(s) ((s)->depth--)
@@ -2545,7 +2637,7 @@ big_varint(pTHX_ const unsigned char *start, const unsigned char *stop, int mode
 static SV *
 varint_text(pTHX_ const unsigned char *start, const unsigned char *stop, int big, uint64_t v)
 {
-    if (!big) return sv_2mortal(newSVpvf("%" UVuf, (UV)v));
+    if (!big && (UVSIZE >= 8 || v <= (uint64_t)UV_MAX)) return sv_2mortal(newSVpvf("%" UVuf, (UV)v));
     {
         SV *b = sv_2mortal(big_varint(aTHX_ start, stop, 0));
         return sv_2mortal(newSVpvf("%" SVf, SVfARG(b)));
@@ -2594,7 +2686,7 @@ check_utf8(pTHX_ dec_t *s, const unsigned char *p, size_t n)
  * strings needs few). */
 
 STL_INLINE void
-sbit_set(dec_t *s, uint64_t off)
+sbit_set(pTHX_ dec_t *s, uint64_t off)
 {
     size_t pos = (size_t)(off - 1);
     unsigned char *b = s->sbits[pos / SB_SPAN];
@@ -2634,7 +2726,7 @@ rd_string(pTHX_ dec_t *s, int t, const unsigned char *at, const unsigned char **
     }
     *pp = rd_bytes(aTHX_ s, *n, "string");
     if (*utf8 && s->vutf8) check_utf8(aTHX_ s, *pp, *n);
-    sbit_set(s, off);
+    sbit_set(aTHX_ s, off);
 }
 
 /* The string a COPY at `at` refers to. */
@@ -2650,7 +2742,7 @@ copy_string(pTHX_ dec_t *s, const unsigned char *at, const unsigned char **pp, s
     t = *p++ & 0x7f;
     if (t >= T_SHORT_BINARY) { *n = (size_t)(t - T_SHORT_BINARY); *utf8 = 0; }
     else {
-        uint64_t len;
+        uint64_t len = 0;    /* checked when the string was read; 0 for the compiler */
         stl_varint_get(&p, s->end, &len);
         *n = (size_t)len;
         *utf8 = t == T_STR_UTF8;
@@ -2815,6 +2907,7 @@ leaf(pTHX_ dec_t *s)
     if (t == T_VARINT || t == T_NEG_VARINT) {
         p = at + 1;
         if (STL_UNLIKELY(stl_varint_get(&p, s->end, &u) != STL_VI_OK)) return NULL;
+        if (STERIOL_INT32 && u > (t == T_VARINT ? INT32_UMAX : INT32_NMAX - 1)) return NULL;
         if (t == T_VARINT) { s->p = p; return newSVuv((UV)u); }
         if (STL_UNLIKELY(!u || u > (uint64_t)IV_MAX)) return NULL;
         s->p = p;
@@ -2825,7 +2918,7 @@ leaf(pTHX_ dec_t *s)
         size_t n = (size_t)(t - T_SHORT_BINARY);
         uint64_t off = OFF(s, at);
         if (STL_UNLIKELY(n >= (size_t)(s->end - at))) return NULL;
-        sbit_set(s, off);
+        sbit_set(aTHX_ s, off);
         s->p = at + 1 + n;
         return newSVpvn((const char *)at + 1, n);
     }
@@ -2833,6 +2926,7 @@ leaf(pTHX_ dec_t *s)
     case T_ZIGZAG:
         p = at + 1;
         if (STL_UNLIKELY(stl_varint_get(&p, s->end, &u) != STL_VI_OK)) return NULL;
+        if (STERIOL_INT32 && u > INT32_UMAX) return NULL;
         s->p = p;
         return newSViv((u & 1) ? -(IV)(u >> 1) - 1 : (IV)(u >> 1));
     case T_DOUBLE:
@@ -3300,12 +3394,14 @@ r_int(dec_t *s, uint64_t *u, int *neg)
     if (t == T_VARINT || t == T_NEG_VARINT) {
         if (stl_varint_get(&p, s->end, u) != STL_VI_OK) return 0;
         if (t == T_NEG_VARINT) { if (!*u) return 0; *neg = 1; }
+        if (STERIOL_INT32 && *u > (*neg ? INT32_NMAX : INT32_UMAX)) return 0;    /* the slow path makes a Steriol::Int */
         s->p = p;
         return 1;
     }
     if (t == T_ZIGZAG) {
         uint64_t z;
         if (stl_varint_get(&p, s->end, &z) != STL_VI_OK) return 0;
+        if (STERIOL_INT32 && z > INT32_UMAX) return 0;
         *neg = (int)(z & 1);
         *u = (z & 1) ? (z >> 1) + 1 : z >> 1;
         s->p = p;
@@ -3503,7 +3599,7 @@ r_packed(pTHX_ dec_t *s, SV *slot, const unsigned char *at)
     int utf8;
     HV *types = get_hv("Steriol::Packed::TYPES", 0), *hv;
     SV **svp = NULL, **szp = NULL;
-    UV size;
+    UV size = 0;    /* DFAIL does not return; 0 for the compiler */
     uint64_t n;
     string_item(aTHX_ s, "packed element type", SI_UTF8, &kp, &kn, &utf8);
     if (types && kn <= I32_MAX) svp = hv_fetch(types, (const char *)kp, -(I32)kn, 0);
@@ -3623,6 +3719,7 @@ item_(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
     case T_VARINT:
         start = s->p;
         u = rd_varint(aTHX_ s, &big);
+        if (STERIOL_INT32 && u > INT32_UMAX) big = 1;    /* a Steriol::Int, by the reference code */
         if (big) sv_setsv(slot, sv_2mortal(big_varint(aTHX_ start, s->p, 0)));
         else sv_setuv(slot, (UV)u);
         return NULL;
@@ -3630,6 +3727,7 @@ item_(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
         SV *v;
         start = s->p;
         u = rd_varint(aTHX_ s, &big);
+        if (STERIOL_INT32 && u > INT32_UMAX) big = 1;    /* a Steriol::Int, by the reference code */
         if (!s->rud1 || s->plain) {
             if (big) sv_setsv(slot, sv_2mortal(big_varint(aTHX_ start, s->p, 2)));
             else sv_setiv(slot, (u & 1) ? -(IV)(u >> 1) - 1 : (IV)(u >> 1));
@@ -3644,6 +3742,7 @@ item_(pTHX_ dec_t *s, SV *slot, int in_slot, size_t base)
         start = s->p;
         u = rd_varint(aTHX_ s, &big);
         if (!big && !u) DFAILS(s, at, "NEG_VARINT of 0");
+        if (STERIOL_INT32 && u > INT32_NMAX) big = 1;
         if (big || u > (uint64_t)IV_MAX + 1) sv_setsv(slot, sv_2mortal(big_varint(aTHX_ start, s->p, 1)));
         else sv_setiv(slot, u == (uint64_t)IV_MAX + 1 ? IV_MIN : -(IV)u);
         return NULL;
@@ -3996,6 +4095,50 @@ decode_inflated(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, in
     return st;
 }
 
+/* A document longer than this (which may nest deeper than the C stack
+ * holds: STERIOL_STACK_BUDGET) is decoded inside an eval, decode_guarded,
+ * so that the reference code can do it instead. A shorter one nests at most
+ * this deep. */
+#ifndef DEC_GUARD_BYTES
+#  define DEC_GUARD_BYTES 512
+#endif
+
+/* decode_doc inside an eval (Steriol::XS::_guarded): DEC_HANDOFF when the
+ * document nests too deep for the C stack, else what decode_doc gives (its
+ * error passed on). */
+static int
+decode_guarded(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int want_body,
+               int want_header, int stream, SV **data, SV **header, size_t *consumed)
+{
+    dMY_CXT;
+    struct dguard g;
+    char base;
+    g.o = o; g.buf = buf; g.len = len;
+    g.want_body = want_body; g.want_header = want_header; g.stream = stream;
+    g.data = data; g.header = header; g.consumed = consumed;
+    g.st = DEC_HANDOFF;
+    g.deep = 0;
+    g.base = &base;
+    MY_CXT.guard = &g;
+    {
+        dSP;
+        PUSHMARK(SP);
+        PUTBACK;
+        call_pv("Steriol::XS::_guarded", G_VOID | G_EVAL);
+    }
+    MY_CXT.guard = NULL;
+    if (SvTRUE(ERRSV)) {
+        if (g.deep) {
+            *data = *header = NULL;
+            *consumed = 0;
+            sv_setpvs(ERRSV, "");
+            return DEC_HANDOFF;
+        }
+        croak_sv(ERRSV);
+    }
+    return g.st;
+}
+
 /* Decodes the document at buf[0 .. len): DEC_OK with *data, *header and
  * *consumed set, or DEC_HANDOFF when the reference code is to do it (its
  * page or a broken document head: decided before anything runs). */
@@ -4004,12 +4147,18 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
            int stream, SV **data, SV **header, size_t *consumed)
 {
     dec_t *s;
+    char base;    /* where the C stack is now: stack_used */
     const unsigned char *p = buf, *end = buf + len, *sstart;
     uint64_t slen;
     int page, bits = 0, sereal = 0;
     *data = *header = NULL;
     *consumed = 0;
     if (len < 6) return DEC_HANDOFF;
+    if (len > DEC_GUARD_BYTES) {
+        dMY_CXT;
+        if (!MY_CXT.guard)
+            return decode_guarded(aTHX_ o, buf, len, want_body, want_header, stream, data, header, consumed);
+    }
     if (STL_UNLIKELY(buf[4] & 0xf0)) {
         /* compressed: Steriol 1 types 2 to 4; Sereal's types 2 to 4 at the
          * protocol versions that have them (Sereal 1 goes to the reference code) */
@@ -4053,6 +4202,11 @@ decode_doc(pTHX_ const dec_opt *o, const unsigned char *buf, size_t len, int wan
     }
     SAVEDESTRUCTOR_X(dec_free_destructor, s);
     s->o = o;
+    {
+        dMY_CXT;
+        s->guard = (struct dguard *)MY_CXT.guard;
+        s->stack_base = s->guard ? s->guard->base : &base;
+    }
     s->buf = buf;
     s->rud1 = page == PAGE_RUD1;
     s->sereal = sereal;
@@ -4321,6 +4475,17 @@ _z_decompress(int method, SV *blob, UV size)
     XSRETURN(2);
   }
 
+void
+_guarded()
+  CODE:
+  {
+    dMY_CXT;
+    struct dguard *g = (struct dguard *)MY_CXT.guard;
+    if (g)
+        g->st = decode_doc(aTHX_ g->o, g->buf, g->len, g->want_body, g->want_header, g->stream,
+                           g->data, g->header, g->consumed);
+  }
+
 int
 _threads_built()
   CODE:
@@ -4340,8 +4505,11 @@ encode(SV *self, SV *data, SV *header = NULL)
   {
     const enc_opt *o = enc_opts(aTHX_ self);
     if (o && (o->page == PAGE_PERL || o->page == PAGE_RUD1)) {
-        ST(0) = encode_doc(aTHX_ o, data, header);
-        XSRETURN(1);
+        SV *doc = encode_doc(aTHX_ o, data, header);
+        if (doc) {
+            ST(0) = doc;
+            XSRETURN(1);
+        }
     }
     STAT_INC(enc_handoff);
     {

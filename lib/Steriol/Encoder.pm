@@ -146,6 +146,12 @@ The deepest nesting written, by the decoder's measure (see
 L<Steriol::Decoder/max_recursion_depth>), so that a decoder with the same
 limit reads every document written; default 10000.
 
+The XS backend goes one C function deeper for each level; where the data
+would take more than STERIOL_STACK_BUDGET bytes of the C stack (256 KiB
+unless set at build time, see INSTALL), the pure-Perl backend writes the
+document instead, with the same bytes; FREEZE methods that already ran
+for it run again.
+
 =item C<canonical>
 
 Sets the defaults of C<sort_keys> (1) and C<canonical_refs> (1), as in

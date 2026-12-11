@@ -1,6 +1,9 @@
 use v5.36;
 use Test::More;
 use Steriol::Packed;
+use Steriol::Int;
+use Steriol::Registry ();
+use Math::BigInt;
 use Steriol::Typed;
 use Steriol::State;
 use Steriol::Bytes;
@@ -10,22 +13,28 @@ use Steriol::Decoder;
 
 # --- Steriol::Packed ------------------------------------------------------------
 {
+    # the extremes exact on any perl: on one with 32-bit integers those of
+    # u64 and i64 beyond them are Steriol::Int values
     my %range = (u8 => [ 0, 255 ], i8 => [ -128, 127 ], u16 => [ 0, 65535 ], i16 => [ -32768, 32767 ],
         u32 => [ 0, 4294967295 ], i32 => [ -2147483648, 2147483647 ],
-        u64 => [ 0, ~0 ], i64 => [ -9223372036854775807 - 1, 9223372036854775807 ]);
+        u64 => [ 0, '18446744073709551615' ], i64 => [ '-9223372036854775808', '9223372036854775807' ]);
+    my $int64 = sub ($s) { Steriol::Registry::INT32 ? Steriol::Int::_of(Math::BigInt->new($s)) : 0 + $s };
     for my $t (sort keys %range) {
-        my ($lo, $hi) = @{ $range{$t} };
+        my ($lo, $hi) = map { $int64->($_) } @{ $range{$t} };
         my $p = Steriol::Packed->new($t, $lo, $hi, 0);
         is($p->type, $t, "$t type");
         is($p->count, 3, "$t count");
         is(length $p->bytes, 3 * $p->element_size, "$t size");
-        is_deeply([ $p->list ], [ $lo, $hi, 0 ], "$t extremes");
-        is_deeply([ Steriol::Packed->from_bytes($t, $p->bytes)->list ], [ $lo, $hi, 0 ], "$t from_bytes");
-        eval { Steriol::Packed->new($t, $lo - 1) } if $lo > -9223372036854775807 - 1 && $lo != 0;
-        eval { Steriol::Packed->new($t, -1) } if $lo == 0;
-        like($@, qr/\ASteriol::Packed: element 0 .* is not an integer in the range of $t/, "$t below range")
-            if $lo != -9223372036854775807 - 1;
+        is_deeply([ map {"$_"} $p->list ], [ "$lo", "$hi", 0 ], "$t extremes");
+        is_deeply([ map {"$_"} Steriol::Packed->from_bytes($t, $p->bytes)->list ], [ "$lo", "$hi", 0 ], "$t from_bytes");
+        next if "$lo" eq '-9223372036854775808';    # one below is no exact native number
+        eval { Steriol::Packed->new($t, $lo == 0 ? -1 : Math::BigInt->new("$lo")->bdec) };
+        like($@, qr/\ASteriol::Packed: element 0 .* is not an integer in the range of $t/, "$t below range");
     }
+    is(unpack('H*', Steriol::Packed->new('i64', $int64->('-2'), $int64->('4294967296'))->bytes),
+        'feffffffffffffff' . '0000000001000000', 'i64 bytes, little-endian two\'s complement');
+    is(unpack('H*', Steriol::Packed->new('u64', $int64->('18446744073709551615'))->bytes),
+        'ffffffffffffffff', 'u64 bytes');
     eval { Steriol::Packed->new('u8', 256) };
     like($@, qr/not an integer in the range of u8/, 'u8 above range');
     eval { Steriol::Packed->new('i32', 1.5) };

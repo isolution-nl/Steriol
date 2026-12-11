@@ -15,6 +15,7 @@ use Math::BigRat ();
 use Steriol::Registry qw(:all);
 use Steriol::Writer;
 use Steriol::Compress ();
+use Steriol::Int ();
 use List::Util ();
 
 our $VERSION = '0.003';
@@ -416,7 +417,7 @@ sub _is_value_class ($v, $rud1 = 0) {
 sub _weak_targets ($s, $v, $seen) {
     return unless ref $v;
     return if $seen->{ refaddr $v }++;
-    return if blessed $v && !$s->{o}{sereal} && (_is_value_class($v) || re::is_regexp($v));
+    return if blessed $v && (!$s->{o}{sereal} && (_is_value_class($v) || re::is_regexp($v)) || $v->isa('Steriol::Int'));
     my $type = reftype $v;
     if ($type eq 'ARRAY') {
         return if tied @$v;
@@ -495,6 +496,11 @@ sub _emit_value ($s, $v, $rc, $weak, $depth) {
     return _emit_scalar($s, $v) unless ref $v;
     my $o     = $s->{o};
     my $class = blessed $v;
+    if (defined $class && $o->{sereal} && $v->isa('Steriol::Int')) {    # a plain integer, as on a 64-bit perl
+        _fail($s, "a weak reference to a $class value cannot stay weak") if $weak;
+        $s->{buf} .= _sereal_int_item($v) // _fail($s, "the $class $v does not fit 64 bits, Sereal's limit");
+        return;
+    }
     if (defined $class && !$o->{sereal}) {    # Sereal: both are objects
         if (_is_value_class($v)) {
             _fail($s, "a weak reference to a $class value cannot stay weak") if $weak;
@@ -720,9 +726,18 @@ sub _bigint_item ($n) {
     return $n->is_neg ? chr(NEG_VARINT) . varint($n->copy->babs) : chr(VARINT) . varint($n);
 }
 
+# A Steriol::Int in a Sereal document: the plain integer, when it fits 64
+# bits (Sereal's limit); else undef.
+sub _sereal_int_item ($v) {
+    return Steriol::Int::_fits64($v) ? _bigint_item($v) : undef;
+}
+
 # A double: FLOAT when it is a float exactly (bit for bit through a float
-# and back), else DOUBLE.
+# and back), else DOUBLE. Every NaN is the one canonical NaN, the quiet
+# positive one: FLOAT 0x7FC00000 (the double 0x7FF8000000000000), whatever
+# bits the platform gave it.
 sub _float_item ($x) {
+    return chr(FLOAT) . "\x00\x00\xc0\x7f" if $x != $x;
     my $f = pack('f<', $x);
     return chr(FLOAT) . $f if pack('d<', unpack('f<', $f)) eq pack('d<', $x);
     return chr(DOUBLE) . pack('d<', $x);

@@ -23,7 +23,7 @@ sub new ($class, $value) {
               && $value->is_int
             : $value =~ /\A-?[0-9]+\z/);
     Carp::croak('Steriol::Sint: the value is an integer (a native one or a Math::BigInt)') unless $ok;
-    $value = 0 + $value if !ref $value && $value >= -9223372036854775808 && $value <= 18446744073709551615
+    $value = 0 + $value if !ref $value && $value >= -(~0 >> 1) - 1 && $value <= ~0    # the native integers
         && "$value" eq '' . (0 + $value);
     return bless \$value, $class;
 }

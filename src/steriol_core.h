@@ -19,9 +19,19 @@
  *
  * Define STERIOL_NO_THREADS to build without pthreads: the parallel paths
  * then run on the calling thread.
+ *
+ * Include it before perl.h: where perl.h maps malloc, calloc and free to
+ * the interpreter's allocator (PERL_IMPLICIT_SYS, as on Windows), those
+ * macros need my_perl, which code without a Perl context does not have.
+ * Included first, this code calls the C library's own, and so allocates
+ * and frees with one allocator.
  */
 #ifndef STERIOL_CORE_H
 #define STERIOL_CORE_H
+
+#ifdef PERL_REVISION
+#  error "include steriol_core.h before perl.h (it uses the C library's malloc and free)"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
