@@ -4,7 +4,7 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # The backend: an XS one when it loads, unless STERIOL_PP is set; else PP.
@@ -68,6 +68,16 @@ An unknown option is an error.
 
 Returns the document as a byte string. With C<$header_data>, that value
 is written as the user-metadata header, on the same page.
+
+=head2 encode_to_file
+
+    $enc->encode_to_file($file, $data);
+    $enc->encode_to_file($file, $data, 1);    # append
+    Steriol::Encoder->encode_to_file($file, $data);
+
+Writes the document of C<$data> to C<$file>, replacing it, or appended
+to it when the third argument is true; called on the class, with default
+options. Croaks when the file cannot be opened, written or closed.
 
 =head2 page
 

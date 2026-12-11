@@ -7,7 +7,7 @@ use Exporter 'import';
 use Carp ();
 use Math::BigInt ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 
 use constant {
     MAGIC            => "=\xF3tl",
@@ -312,6 +312,11 @@ The shortest varint of a non-negative integer, native or L<Math::BigInt>.
 =head2 zigzag
 
 The zigzag varint of any integer, native or L<Math::BigInt>.
+
+=for Pod::Coverage check_threads
+
+(C<check_threads> is internal: the encoders and decoders check their
+C<threads> option with it.)
 
 =head1 SEE ALSO
 

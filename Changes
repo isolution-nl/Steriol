@@ -3,7 +3,25 @@ Revision history for Steriol
 Newest first. Compatibility: every later Steriol decoder reads every
 earlier protocol version, so upgrade the readers before the writers.
 
-0.001  Unreleased
+0.002  2026-12-11
+    - A stable fix release of 0.001.
+    - XS: the class name of a stash is fetched once and checked for NULL
+      before it is compared (GCC 15 -Wnonnull warned at three places in
+      lib/Steriol/XS.xs).
+    - POD for the public methods the decoder and encoder had without it:
+      decode_with_offset, decode_with_header_and_offset,
+      decode_only_header_with_offset, bytes_consumed, decode_from_file
+      (Steriol::Decoder) and encode_to_file (Steriol::Encoder); the PP
+      backends refer to them. Steriol::Registry::check_threads is marked
+      internal. xt/pod-coverage.t passes.
+    - POD for the decoder options that had none: no_thaw_objects,
+      set_readonly, set_readonly_scalars, incremental,
+      max_uncompressed_size (accepted, but changes nothing while
+      compression is not built) and threads.
+    - make dist leaves extended attributes out of the tarball where tar
+      knows --no-xattrs (macOS added one to every file).
+
+0.001  2026-12-10
     - First release.
     - Steriol protocol 1: the format, specified in Steriol::Spec, a
       modified and incompatible derivative of the Sereal 7.00

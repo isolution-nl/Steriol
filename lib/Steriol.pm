@@ -7,7 +7,7 @@ use Exporter 'import';
 use Steriol::Encoder;
 use Steriol::Decoder;
 
-our $VERSION   = '0.001';
+our $VERSION   = '0.002';
 $Carp::Internal{ +__PACKAGE__ }++;
 our @EXPORT_OK = qw(encode_steriol decode_steriol looks_like_steriol encode_sereal looks_like_sereal);
 our %EXPORT_TAGS = (all => \@EXPORT_OK);

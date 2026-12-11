@@ -6,7 +6,7 @@ use warnings;
 use Carp ();
 use Math::BigInt ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # A strict UTF-8 sequence: shortest forms, no surrogates, nothing above U+10FFFF.

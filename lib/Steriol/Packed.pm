@@ -5,7 +5,7 @@ use strict;
 use warnings;
 use Carp ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 
 # Element type => [pack format, byte size, minimum, maximum] (integers).
 our %TYPES = (

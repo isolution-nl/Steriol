@@ -5,7 +5,7 @@ use strict;
 use warnings;
 use Carp ();
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 
 sub new ($class, $bytes) {
     Carp::croak('Steriol::Bytes: not a byte string (it has characters above 0xFF)')

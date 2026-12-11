@@ -1,6 +1,7 @@
 use v5.36;
 use Config;
 use ExtUtils::MakeMaker;
+use File::Spec ();
 
 # The XS backend is built when a C compiler works, unless STERIOL_PP is
 # set; without it the pure-Perl backend does everything.
@@ -41,13 +42,18 @@ else {
 # (Steriol::Spec is POD only).
 my %provides = map {
     my $file = 'lib/' . s{::}{/}gr . '.pm';
-    ($_ => { file => $file, version => '0.001' })
+    ($_ => { file => $file, version => '0.002' })
 } qw(
     Steriol Steriol::Bytes Steriol::Decoder Steriol::Decoder::PP Steriol::Decoder::XS
     Steriol::Dump Steriol::Encoder Steriol::Encoder::PP Steriol::Encoder::XS Steriol::Exact
     Steriol::Hash::Ordered Steriol::Packed Steriol::Plugin Steriol::Reader Steriol::Registry
     Steriol::Sint Steriol::State Steriol::Typed Steriol::Writer Steriol::XS
 );
+
+# make dist: no extended attributes in the tarball (macOS adds one to every
+# file, which GNU tar warns about on unpacking), where tar knows the flag.
+my $tarflags = system('tar --no-xattrs -cf ' . File::Spec->devnull . ' Makefile.PL >'
+    . File::Spec->devnull . ' 2>&1') == 0 ? '--no-xattrs -cvf' : 'cvf';
 
 WriteMakefile(
     %xs,
@@ -63,6 +69,7 @@ WriteMakefile(
         'ExtUtils::CBuilder'  => 0,
         'ExtUtils::MakeMaker' => '6.64',
         'File::Find'          => 0,
+        'File::Spec'          => 0,
     },
     BUILD_REQUIRES => {
         'ExtUtils::ParseXS' => 0,
@@ -118,5 +125,5 @@ WriteMakefile(
         no_index => { directory => [qw(t xt maint src)] },
         provides => \%provides,
     },
-    dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz' },
+    dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz', TARFLAGS => $tarflags },
 );

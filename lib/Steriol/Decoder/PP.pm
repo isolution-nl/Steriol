@@ -20,7 +20,7 @@ use Steriol::Packed;
 use Steriol::Bytes;
 use Steriol::Sint;
 
-our $VERSION = '0.001';
+our $VERSION = '0.002';
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(
@@ -964,7 +964,7 @@ are those of L<Steriol::Decoder>; see there for the options.
 
 =head1 METHODS
 
-=head2 new, decode, decode_with_header, decode_only_header, looks_like_steriol
+=head2 new, decode, decode_with_header, decode_only_header, decode_with_offset, decode_with_header_and_offset, decode_only_header_with_offset, bytes_consumed, decode_from_file, looks_like_steriol, looks_like_sereal
 
 See L<Steriol::Decoder>.
 

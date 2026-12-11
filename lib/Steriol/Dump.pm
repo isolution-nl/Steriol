@@ -11,7 +11,7 @@ use Steriol::Reader;
 use Steriol::Exact;
 use Steriol::Packed;
 
-our $VERSION   = '0.001';
+our $VERSION   = '0.002';
 our @EXPORT_OK = qw(dump_steriol);
 
 # Returns the annotated dump as text; on a malformed document the lines
