@@ -49,7 +49,7 @@ else {
 
 # For PAUSE: every package, by its file, at the distribution's version
 # (Steriol::Spec is POD only).
-my $version = '0.003';
+my $version = '0.003_001';
 my %provides = map {
     my $file = 'lib/' . s{::}{/}gr . '.pm';
     ($_ => { file => $file, version => $version })
@@ -71,10 +71,10 @@ WriteMakefile(
     NAME             => 'Steriol',
     AUTHOR           => 'Ruud H.G. van Tol <druud@cpan.org>',
     VERSION_FROM     => 'lib/Steriol.pm',
-    # An odd version is a trial release: 0.003 goes to CPAN as a TRIAL
-    # (META release_status 'testing', make dist writes
-    # Steriol-0.003-TRIAL.tar.gz); an even one is stable.
-    ($version =~ /[13579]\z/ ? (DISTVNAME => "Steriol-$version-TRIAL") : ()),
+    # An odd minor version is a series of developer releases, 0.003_001,
+    # 0.003_002, ... (META release_status 'testing', not indexed by PAUSE;
+    # make dist writes Steriol-0.003_001.tar.gz); the next stable one is
+    # the even 0.004.
     ABSTRACT_FROM    => 'lib/Steriol.pm',
     LICENSE          => 'mit',
     MIN_PERL_VERSION => '5.036',
@@ -123,7 +123,7 @@ WriteMakefile(
     },
     META_MERGE => {
         'meta-spec' => { version => 2 },
-        ($version =~ /[13579]\z/ ? (release_status => 'testing') : ()),
+        ($version =~ /_/ ? (release_status => 'testing') : ()),
         resources   => {
             repository => {
                 type => 'git',

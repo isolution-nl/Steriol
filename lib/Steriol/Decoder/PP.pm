@@ -25,7 +25,8 @@ use Steriol::Compress ();
 # The largest native IV, by INT32 alone (which agrees with ~0 >> 1).
 use constant IV_MAX => INT32 ? 2147483647 : ~0 >> 1;
 
-our $VERSION = '0.003';
+our $VERSION = '0.003_001';
+$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my %OPTION = map { $_ => 1 } qw(

@@ -8,7 +8,8 @@ use Exporter 'import';
 use Carp ();
 use Math::BigInt ();
 
-our $VERSION = '0.003';
+our $VERSION = '0.003_001';
+$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
 
 # A perl whose integers (IV, UV) have 32 bits: an integer item beyond them
 # but within 64 bits decodes as a Steriol::Int (Steriol, "32-BIT PERLS").

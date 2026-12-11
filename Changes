@@ -3,9 +3,10 @@ Revision history for Steriol
 Newest first. Compatibility: every later Steriol decoder reads every
 earlier protocol version, so upgrade the readers before the writers.
 
-0.003  Unreleased
-    - A trial release (an odd version is one): make dist writes
-      Steriol-0.003-TRIAL.tar.gz, META says release_status 'testing'.
+0.003_001  Unreleased
+    - A developer release: an odd minor version is a series of them
+      (0.003_001, 0.003_002, ...), not indexed by PAUSE, META says
+      release_status 'testing'; the next stable release is 0.004.
     - Document compression, Snappy, zlib and Zstandard, with Sereal's
       options (compress, compress_threshold, compress_level, snappy,
       snappy_incr, snappy_threshold), in Steriol documents and Sereal

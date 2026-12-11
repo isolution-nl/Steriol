@@ -9,7 +9,7 @@ my @modules = qw(
     Steriol::Dump
 );
 use_ok($_) for @modules;
-is($_->VERSION, '0.003', "$_ version") for @modules;
+is($_->VERSION, '0.003001', "$_ version") for @modules;
 
 # Every module declares the same version, on a line of its own (as PAUSE reads it).
 use File::Find ();
@@ -18,7 +18,7 @@ File::Find::find({ no_chdir => 1, wanted => sub { push @pm, $_ if /\.pm\z/ } }, 
 for my $f (sort @pm) {
     open my $fh, "<", $f or die "$f: $!";
     my @v = map { /^our \$VERSION\s*=\s*'([^']+)';$/ ? $1 : () } <$fh>;
-    is("@v", $Steriol::VERSION, "version of $f");
+    is("@v" =~ tr/_//dr, $Steriol::VERSION, "version of $f");    # as written, 0.003_001
 }
 
 like(Steriol::Encoder->backend, qr/\ASteriol::Encoder::(?:PP|XS)\z/, 'encoder backend');

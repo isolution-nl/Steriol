@@ -7,7 +7,8 @@ use Carp ();
 use Scalar::Util qw(reftype);
 use Steriol::Registry ();
 
-our $VERSION = '0.003';
+our $VERSION = '0.003_001';
+$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
 $Carp::Internal{ +__PACKAGE__ }++;
 
 my (%BY_OFFSET, %BY_NAME);

@@ -5,7 +5,8 @@ use strict;
 use warnings;
 use Carp ();
 
-our $VERSION = '0.003';
+our $VERSION = '0.003_001';
+$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
 $Carp::Internal{ +__PACKAGE__ }++;
 
 # Document compression: the methods by their document type (Sereal's

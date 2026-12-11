@@ -4,10 +4,12 @@ use v5.36;
 use strict;
 use warnings;
 
-our $VERSION = '0.003';
+our $VERSION = '0.003_001';
+our $XS_VERSION = $VERSION;    # the bootstrap compares the string the build compiled in
+$VERSION =~ tr/_//d;    # 0.003_001 is a developer release; numeric 0.003001
 
 require XSLoader;
-XSLoader::load('Steriol::XS', $VERSION);
+XSLoader::load('Steriol::XS', $XS_VERSION);
 
 # The C code reports errors and warnings through these, so that Carp
 # names the caller's line, as for the pure-Perl code.
