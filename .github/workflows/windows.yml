@@ -13,7 +13,7 @@ jobs:
       matrix:
         perl: ['5.36', '5.40']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: shogo82148/actions-setup-perl@v1
         with:
           perl-version: ${{ matrix.perl }}
