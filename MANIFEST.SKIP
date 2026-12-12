@@ -1,5 +1,6 @@
 # Version control and OS litter
 ^\.git/
+^\.github/
 ^\.gitignore$
 \.DS_Store$
 ^_

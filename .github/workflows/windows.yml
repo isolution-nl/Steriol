@@ -1,0 +1,26 @@
+# Steriol on MSWin32: Strawberry Perl (gcc, gmake), the oldest supported Perl and the newest.
+# CPAN Testers covers Windows only now and then; this runs on every push.
+name: windows
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: ['5.36', '5.40']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+          distribution: strawberry
+      - run: perl -V
+      - run: perl Makefile.PL
+      - run: gmake
+      - run: gmake test
+        env:
+          AUTOMATED_TESTING: 1
